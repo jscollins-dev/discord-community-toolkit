@@ -57,8 +57,9 @@ The "may depend on" column is enforced in CI for every package with dependency-c
 rules in `.dependency-cruiser.cjs`). A feature package that imports discord.js, Drizzle, a Node built-in or
 another feature package fails the build. Test files follow their package's rules, and may also import
 `@dctk/core/testing`, vitest and Node built-ins; package code outside tests may not import `@dctk/core/testing`
-(apps may). No source file may import build output (`dist/`). The check also fails if any `.ts` file under
-`packages/*/src` or `apps/*/src` was not checked.
+(apps may). No source file may import build output (`dist/`). Specifiers passed to `vi.importActual`, `vi.mock` and
+the other vitest loaders are checked against the same rules. The check also fails if any `.ts` file under
+`packages/*/src` or `apps/*/src` was not checked, or if `src` holds any other file type except `.json` data.
 
 ## Using it in your own bot
 
