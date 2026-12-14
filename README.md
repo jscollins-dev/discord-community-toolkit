@@ -47,14 +47,17 @@ Because handlers are pure, every feature is tested with fixtures: no Discord, no
 | `@dctk/core` | Events, effects, planner, ports (`Store`, `DiscordPort`, `Clock`), permission calculation | nothing |
 | `@dctk/config` | Config and blueprint schemas, validation, examples | zod |
 | `@dctk/db` | Drizzle (Postgres) schema. Schema only: your app owns migrations | drizzle-orm |
-| `@dctk/discord-node` | discord.js Gateway client, effect executor, slash-command plumbing, `/readyz` | core, config, discord.js |
+| `@dctk/discord-node` | discord.js Gateway client, effect executor, slash-command plumbing, `/readyz` | core, config, discord.js, `node:http` and `node:net` (for `/readyz`) |
 | `@dctk/automod` | Automod rules | core |
 | `@dctk/moderation` | Moderation actions and cases | core |
 | `@dctk/reports` | Member reports | core |
 | `apps/example-bot` | Shows how an app composes the packages | everything |
 
-The "may depend on" column is enforced in CI with dependency-cruiser (`pnpm boundaries`). A feature package
-that imports discord.js, Drizzle, a Node built-in or another feature package fails the build.
+The "may depend on" column is enforced in CI for every package with dependency-cruiser (`pnpm boundaries`,
+rules in `.dependency-cruiser.cjs`). A feature package that imports discord.js, Drizzle, a Node built-in or
+another feature package fails the build. Test files follow their package's rules, and may also import
+`@dctk/core/testing`, vitest and Node built-ins. The check also fails if any `.ts` file under `packages/*/src` or
+`apps/*/src` was not checked.
 
 ## Using it in your own bot
 

@@ -1,37 +1,74 @@
 /**
- * Package boundaries. CI fails on any violation.
+ * Package boundaries: the "May depend on" table in README.md, enforced. CI fails on any violation.
  *
- *   core                          imports nothing outside itself: no Node, Discord, database or npm packages.
- *   automod, moderation, reports  import only themselves and @dctk/core. No discord.js, no Drizzle,
- *                                 no Node built-ins, no other toolkit package.
- *   config                        may use zod only.
+ *   core                          nothing outside itself: no Node, Discord, database or npm packages.
+ *   config                        zod.
+ *   db                            drizzle-orm.
+ *   discord-node                  core, config, discord.js, and node:http / node:net for /readyz.
+ *   automod, moderation, reports  core. No discord.js, no Drizzle, no Node built-ins, no other toolkit package.
+ *   apps/*                        anything.
  *
- * Test files may import vitest; the rules apply to everything else.
+ * Test files (*.test.ts) follow the same rules as their package, and may also import @dctk/core/testing,
+ * vitest and Node built-ins. Nothing else is exempt.
  */
-const FEATURES = '(automod|moderation|reports)';
+
+/** Path patterns for an npm package, installed flat or through pnpm's virtual store. */
+function npm(name) {
+  const escaped = name.replace(/[.]/g, '\\.');
+  return [`^node_modules/${escaped}/`, `^node_modules/\\.pnpm/${escaped}@`];
+}
+
+/** Node built-ins as dependency-cruiser resolves them (it drops the `node:` prefix). */
+function builtin(...names) {
+  return `^(node:)?(${names.join('|')})$`;
+}
+
+const pkg = (name) => `^packages/${name}/src/`;
+const TEST = '\\.test\\.ts$';
+
+/** What each package may import besides its own src. Keep in step with the README table. */
+const PACKAGES = {
+  core: { allow: [] },
+  config: { allow: [...npm('zod')] },
+  db: { allow: [...npm('drizzle-orm')] },
+  'discord-node': {
+    allow: [pkg('core'), pkg('config'), ...npm('discord.js'), builtin('http', 'net')],
+  },
+  automod: { allow: [pkg('core')] },
+  moderation: { allow: [pkg('core')] },
+  reports: { allow: [pkg('core')] },
+};
+
+/** Extra imports a test file may use on top of its package's allowance. Node built-ins are allowed separately. */
+const TEST_EXTRAS = ['^packages/core/src/testing\\.ts$', ...npm('vitest')];
+
+const packageRules = Object.entries(PACKAGES).flatMap(([name, { allow }]) => [
+  {
+    name: `${name}-may-depend-on`,
+    severity: 'error',
+    comment: `packages/${name} may import only what the README "May depend on" table lists for it.`,
+    from: { path: pkg(name), pathNot: TEST },
+    to: { pathNot: [pkg(name), ...allow] },
+  },
+  {
+    name: `${name}-tests-may-depend-on`,
+    severity: 'error',
+    comment: `Tests in packages/${name} follow the package rules, plus @dctk/core/testing, vitest and Node built-ins.`,
+    from: { path: `${pkg(name)}.*${TEST}` },
+    to: { pathNot: [pkg(name), ...allow, ...TEST_EXTRAS], dependencyTypesNot: ['core'] },
+  },
+]);
 
 /** @type {import('dependency-cruiser').IConfiguration} */
 module.exports = {
   forbidden: [
+    ...packageRules,
     {
-      name: 'features-depend-only-on-core',
+      name: 'no-unknown-package',
       severity: 'error',
-      comment: 'Feature packages return effects; only adapters may touch Discord, the database or Node.',
-      from: { path: `^packages/${FEATURES}/src/`, pathNot: '\\.test\\.ts$' },
-      to: { pathNot: [`^packages/$1/src/`, '^packages/core/'] },
-    },
-    {
-      name: 'core-is-runtime-neutral',
-      severity: 'error',
-      comment: 'core must run anywhere: no imports outside packages/core.',
-      from: { path: '^packages/core/src/', pathNot: '\\.test\\.ts$' },
-      to: { pathNot: '^packages/core/src/' },
-    },
-    {
-      name: 'config-uses-zod-only',
-      severity: 'error',
-      from: { path: '^packages/config/src/', pathNot: '\\.test\\.ts$' },
-      to: { pathNot: ['^packages/config/src/', '^node_modules/zod/', '^node_modules/\\.pnpm/zod@'] },
+      comment: 'Every package under packages/ needs an entry in .dependency-cruiser.cjs (and the README table).',
+      from: { path: '^packages/', pathNot: `^packages/(${Object.keys(PACKAGES).join('|')})/` },
+      to: {},
     },
     {
       name: 'no-circular',
@@ -48,7 +85,9 @@ module.exports = {
   ],
   options: {
     doNotFollow: { path: 'node_modules' },
-    exclude: { path: '(^|/)dist/' },
+    // Only our own build output. A bare "dist/" pattern would also drop imports that resolve into an npm
+    // package's dist folder (vitest, for one), hiding them from the rules above.
+    exclude: { path: '^(packages|apps)/[^/]+/dist/' },
     tsPreCompilationDeps: true,
     tsConfig: { fileName: 'tsconfig.depcruise.json' },
     combinedDependencies: true,
