@@ -9,7 +9,8 @@
  *   apps/*                        anything.
  *
  * Test files (*.test.ts) follow the same rules as their package, and may also import @dctk/core/testing,
- * vitest and Node built-ins. Nothing else is exempt.
+ * vitest and Node built-ins. Nothing else is exempt. @dctk/core/testing is test-only in packages (apps may use it).
+ * No source file may import build output (the dist folder of any package or app).
  */
 
 /** Path patterns for an npm package, installed flat or through pnpm's virtual store. */
@@ -64,6 +65,20 @@ module.exports = {
   forbidden: [
     ...packageRules,
     {
+      name: 'no-build-output',
+      severity: 'error',
+      comment: 'Source imports source. Build output (packages/*/dist, apps/*/dist) is never a valid import target.',
+      from: { path: '^(packages|apps)/[^/]+/src/' },
+      to: { path: '^(packages|apps)/[^/]+/dist/' },
+    },
+    {
+      name: 'core-testing-is-test-only',
+      severity: 'error',
+      comment: '@dctk/core/testing is for tests and apps; package code must not ship it.',
+      from: { path: '^packages/[^/]+/src/', pathNot: TEST },
+      to: { path: '^packages/core/src/testing\\.ts$' },
+    },
+    {
       name: 'no-unknown-package',
       severity: 'error',
       comment: 'Every package under packages/ needs an entry in .dependency-cruiser.cjs (and the README table).',
@@ -84,10 +99,10 @@ module.exports = {
     },
   ],
   options: {
-    doNotFollow: { path: 'node_modules' },
-    // Only our own build output. A bare "dist/" pattern would also drop imports that resolve into an npm
-    // package's dist folder (vitest, for one), hiding them from the rules above.
-    exclude: { path: '^(packages|apps)/[^/]+/dist/' },
+    // No exclude: an excluded path vanishes as an import target too, so a src file importing ../../db/dist/x.js
+    // (or an npm package's dist folder) would pass unchecked. scripts/check-boundaries.mjs cruises only
+    // packages/*/src and apps/*/src; build output then appears only as an import target, never followed.
+    doNotFollow: { path: ['node_modules', '^(packages|apps)/[^/]+/dist/'] },
     tsPreCompilationDeps: true,
     tsConfig: { fileName: 'tsconfig.depcruise.json' },
     combinedDependencies: true,

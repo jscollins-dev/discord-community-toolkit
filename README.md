@@ -56,8 +56,9 @@ Because handlers are pure, every feature is tested with fixtures: no Discord, no
 The "may depend on" column is enforced in CI for every package with dependency-cruiser (`pnpm boundaries`,
 rules in `.dependency-cruiser.cjs`). A feature package that imports discord.js, Drizzle, a Node built-in or
 another feature package fails the build. Test files follow their package's rules, and may also import
-`@dctk/core/testing`, vitest and Node built-ins. The check also fails if any `.ts` file under `packages/*/src` or
-`apps/*/src` was not checked.
+`@dctk/core/testing`, vitest and Node built-ins; package code outside tests may not import `@dctk/core/testing`
+(apps may). No source file may import build output (`dist/`). The check also fails if any `.ts` file under
+`packages/*/src` or `apps/*/src` was not checked.
 
 ## Using it in your own bot
 

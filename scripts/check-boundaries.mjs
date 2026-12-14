@@ -3,7 +3,7 @@
 // reports "no violations" for files it never looked at, which would make this gate pass while checking nothing.
 // So the set of .ts files under packages/*/src and apps/*/src on disk must equal the set dependency-cruiser checked.
 import { execFileSync } from 'node:child_process';
-import { readdirSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 const ROOTS = ['packages', 'apps'];
@@ -18,25 +18,21 @@ function tsFilesUnder(dir) {
   return files;
 }
 
-function sourcesOnDisk() {
-  const files = [];
-  for (const root of ROOTS) {
-    for (const entry of readdirSync(root, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const src = join(root, entry.name, 'src');
-      try {
-        files.push(...tsFilesUnder(src));
-      } catch (error) {
-        if (error.code !== 'ENOENT') throw error;
-      }
-    }
-  }
-  return new Set(files.map((f) => f.split('\\').join('/')));
+// packages/<name>/src and apps/<name>/src: the only directories we cruise, so build output is never a cruise root.
+function srcDirs() {
+  return ROOTS.flatMap((root) =>
+    readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && existsSync(join(root, entry.name, 'src')))
+      .map((entry) => `${root}/${entry.name}/src`),
+  );
 }
+
+const SRC_DIRS = srcDirs();
+const onDisk = new Set(SRC_DIRS.flatMap(tsFilesUnder).map((f) => f.split('\\').join('/')));
 
 let raw;
 try {
-  raw = execFileSync(join('node_modules', '.bin', 'depcruise'), [...ROOTS, '--config', '.dependency-cruiser.cjs', '--output-type', 'json'], {
+  raw = execFileSync(join('node_modules', '.bin', 'depcruise'), [...SRC_DIRS, '--config', '.dependency-cruiser.cjs', '--output-type', 'json'], {
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
   });
@@ -47,7 +43,6 @@ try {
 }
 
 const { modules, summary } = JSON.parse(raw);
-const onDisk = sourcesOnDisk();
 const checked = new Set(modules.map((m) => m.source).filter((s) => /^(packages|apps)\/[^/]+\/src\/.+\.ts$/.test(s)));
 const missing = [...onDisk].filter((f) => !checked.has(f)).sort();
 const unexpected = [...checked].filter((f) => !onDisk.has(f)).sort();
