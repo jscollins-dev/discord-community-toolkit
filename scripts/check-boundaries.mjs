@@ -222,7 +222,7 @@ function vitestLoaderAt(node) {
  * Scans one source file. Returns
  *   problems: `file:line: problem` strings for imports the boundary rules cannot check;
  *   viEdges:  { file, line, method, specifier } for Vitest loader calls, to be checked against the rules.
- * Everywhere: import() takes exactly one bare string literal; the global require is only called directly with one;
+ * Everywhere: import() takes a bare string literal (plus, optionally, an object-literal attributes argument); the global require is only called directly with one;
  *   Vitest loaders are only called directly, with a bare string literal or a literal import('...') first argument.
  * In packages, tests included (apps may load anything): no import.meta.resolve, no createRequire, no loader members
  *   on process / module / Module, and no x.constructor.constructor chains.
@@ -238,12 +238,17 @@ function scan(file) {
   const viEdges = [];
   const lineOf = (node) => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
   const report = (node, problem) => problems.push(`${file}:${lineOf(node)}: ${problem}`);
+  // import('<literal>'), optionally with an object-literal second argument for import attributes
+  // (import('./x.json', { with: { type: 'json' } })). Attributes do not change resolution; the literal is the specifier.
   const isLiteralImport = (n) =>
-    ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword && n.arguments.length === 1 && ts.isStringLiteral(n.arguments[0]);
+    ts.isCallExpression(n) &&
+    n.expression.kind === ts.SyntaxKind.ImportKeyword &&
+    (n.arguments.length === 1 || (n.arguments.length === 2 && ts.isObjectLiteralExpression(n.arguments[1]))) &&
+    ts.isStringLiteral(n.arguments[0]);
 
   const visit = (node) => {
     if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && !isLiteralImport(node)) {
-      report(node, 'import() must take a single plain string literal so the boundary rules can check it');
+      report(node, "import() must take a plain string literal (optionally with an object-literal attributes argument) so the boundary rules can check it");
     }
 
     const isExpressionRef =
