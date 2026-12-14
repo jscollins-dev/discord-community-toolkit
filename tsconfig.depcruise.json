@@ -1,0 +1,20 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false,
+    "noEmit": true,
+    "types": ["node"],
+    "paths": {
+      "@dctk/core": ["./packages/core/src/index.ts"],
+      "@dctk/core/testing": ["./packages/core/src/testing.ts"],
+      "@dctk/config": ["./packages/config/src/index.ts"],
+      "@dctk/config/examples": ["./packages/config/src/examples.ts"],
+      "@dctk/db": ["./packages/db/src/index.ts"],
+      "@dctk/discord-node": ["./packages/discord-node/src/index.ts"],
+      "@dctk/automod": ["./packages/automod/src/index.ts"],
+      "@dctk/moderation": ["./packages/moderation/src/index.ts"],
+      "@dctk/reports": ["./packages/reports/src/index.ts"]
+    }
+  },
+  "include": ["packages/*/src", "apps/*/src"]
+}

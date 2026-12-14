@@ -1,0 +1,90 @@
+# discord-community-toolkit
+
+A reusable toolkit for running a Discord community: moderation first, then the operations a growing
+community needs. TypeScript, Node, discord.js on the Gateway, Postgres through Drizzle.
+
+**Status: scaffold.** The package structure, boundaries and core model are in place. Features are not
+built yet; see the roadmap below.
+
+## What it is for
+
+- Automod for what Discord's native AutoMod does not cover (scam links, repeated messages across
+  channels, join raids), alongside native AutoMod, never instead of it.
+- Moderation actions with required reasons, numbered cases and a mod-log.
+- A member reports queue.
+- A kill switch that pauses automation or stops all actions, without a redeploy.
+
+Later: account linking, role sync, applications, playtest sessions, bug reports and achievements.
+
+## What it is not
+
+- Not a hosted bot. You run your own Discord application with your own token and database.
+- Not a chat archive. Message text is never stored (see [PRIVACY.md](PRIVACY.md)).
+- Not an Administrator bot. It asks for the permissions the enabled features need, and no more.
+
+## How it fits together
+
+Feature code never talks to Discord or the database. A handler takes an event and returns
+**effects**, a description of what should happen:
+
+```
+Gateway event → adapter → normalized event → feature handler → effects → planner → executor → Discord / database
+```
+
+The planner is a pure function in `core`. It decides which effects run, given:
+
+- **the kill switch:** `pause-automation` skips automated punitive actions; `full-stop` skips everything;
+- **dry-run:** plan everything, apply nothing;
+- **idempotency:** an effect key that was already applied (for example, replayed after a Gateway resume) is skipped;
+- **reasons:** an effect without a reason is refused.
+
+Because handlers are pure, every feature is tested with fixtures: no Discord, no database, no mocks of either.
+
+## Packages
+
+| Package | Role | May depend on |
+|---|---|---|
+| `@dctk/core` | Events, effects, planner, ports (`Store`, `DiscordPort`, `Clock`), permission calculation | nothing |
+| `@dctk/config` | Config and blueprint schemas, validation, examples | zod |
+| `@dctk/db` | Drizzle (Postgres) schema. Schema only: your app owns migrations | drizzle-orm |
+| `@dctk/discord-node` | discord.js Gateway client, effect executor, slash-command plumbing, `/readyz` | core, config, discord.js |
+| `@dctk/automod` | Automod rules | core |
+| `@dctk/moderation` | Moderation actions and cases | core |
+| `@dctk/reports` | Member reports | core |
+| `apps/example-bot` | Shows how an app composes the packages | everything |
+
+The "may depend on" column is enforced in CI with dependency-cruiser (`pnpm boundaries`). A feature package
+that imports discord.js, Drizzle, a Node built-in or another feature package fails the build.
+
+## Using it in your own bot
+
+Your app composes the packages with your own config, a Postgres `Store`, and your migrations:
+
+1. Write a config with `defineConfig()` (see `packages/config/src/examples.ts`). Use channel and role IDs by purpose.
+2. Combine `@dctk/db`'s schema with any tables of your own and generate one migration folder with drizzle-kit.
+3. Implement `Store` on that schema; wire `createGatewayClient`, `createExecutor` and `startReadyz` as in
+   `apps/example-bot/src/main.ts`.
+
+`/readyz` answers 200 only when the Gateway session is READY and the database answers, so your deploy
+tooling can tell a running process from a working bot.
+
+## Development
+
+Requires the Node version in `.nvmrc` and pnpm through corepack.
+
+```sh
+corepack enable
+pnpm install
+pnpm check      # build, type-check, test, boundaries
+```
+
+## Roadmap
+
+1. **Moderation (next):** automod rules, cases, warn/timeout/kick/ban, reports, mod-log, kill switch commands.
+2. Account linking and role sync.
+3. Applications, playtest sessions, bug reports and feedback.
+4. Achievements.
+
+## License
+
+GPL-3.0-only. See [LICENSE](LICENSE).

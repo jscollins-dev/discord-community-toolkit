@@ -1,0 +1,13 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/core" },
+    { "path": "packages/config" },
+    { "path": "packages/db" },
+    { "path": "packages/discord-node" },
+    { "path": "packages/automod" },
+    { "path": "packages/moderation" },
+    { "path": "packages/reports" },
+    { "path": "apps/example-bot" }
+  ]
+}
