@@ -12,7 +12,7 @@
 //
 // This is a syntactic gate, not a sandbox: it closes the routes we know of, and review still matters.
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { createRequire, isBuiltin } from 'node:module';
 import { join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
@@ -73,18 +73,40 @@ const missing = [...onDisk].filter((f) => !checked.has(f)).sort();
 const unexpected = [...checked].filter((f) => !onDisk.has(f)).sort();
 
 // ---------------------------------------------------------------------------------------------------------------
-// Syntax checks
+// Syntax checks, with the TypeScript type checker
+//
+// One ts.Program over the cruised files, with the same compiler options dependency-cruiser resolves with, so checks
+// ask what a name *is* (the global require, Vitest's VitestUtils.mock) instead of guessing from its spelling.
+
+const tsconfig = ts.getParsedCommandLineOfConfigFile('tsconfig.depcruise.json', {}, {
+  ...ts.sys,
+  onUnRecoverableConfigFileDiagnostic: (d) => {
+    throw new Error(ts.flattenDiagnosticMessageText(d.messageText, '\n'));
+  },
+});
+const program = ts.createProgram([...onDisk].map((f) => resolve(f)), tsconfig.options);
+const checker = program.getTypeChecker();
+// The Vitest checks find loaders through VitestUtils' declarations. If those types are not in the program, the
+// checks would quietly find nothing, so that is a failure in itself.
+const vitestTypesLoaded = program
+  .getSourceFiles()
+  .some((sf) => /\/node_modules\/(\.pnpm\/vitest@[^/]+\/node_modules\/)?vitest\//.test(sf.fileName.split(sep).join('/')) &&
+    sf.statements.some((st) => ts.isInterfaceDeclaration(st) && st.name.text === 'VitestUtils'));
+if (!vitestTypesLoaded) {
+  console.error('✖ Vitest types (VitestUtils) are not in the TypeScript program; the Vitest loader checks cannot run');
+  process.exit(1);
+}
 
 // Members that load modules or native code without an import edge. Rejected in packages on any receiver,
 // whether reached as obj.name, obj['name'] or destructured ({ name } = obj).
 const LOADER_MEMBERS = new Set(['getBuiltinModule', 'binding', '_linkedBinding', 'dlopen', '_load', '_resolveFilename']);
 // Globals that lead to those loaders or run code from strings. Packages may not reference them, except process.env
-// reads; apps may.
+// reads; apps may. Only the real globals count: a local binding with the same name is ordinary code.
 const RUNTIME_GLOBALS = new Set(['process', 'globalThis', 'global', 'module', 'eval', 'Function']);
-// Vitest helpers that load or replace a module by specifier.
+// Vitest helpers that load or replace a module by specifier: members of Vitest's VitestUtils (the type of both
+// `vi` and `vitest`).
 const VI_LOADERS = new Set(['importActual', 'importMock', 'mock', 'doMock', 'unmock', 'doUnmock']);
-// The ones whose names are distinctive enough to reject on any receiver other than vi.
-const VI_ONLY_NAMES = new Set(['importActual', 'importMock', 'doMock', 'doUnmock']);
+const VITEST_PACKAGE = /\/node_modules\/(\.pnpm\/vitest@[^/]+\/node_modules\/)?vitest\//;
 
 const unwrap = (n) => {
   while (ts.isParenthesizedExpression(n) || ts.isAsExpression(n) || ts.isNonNullExpression(n) || ts.isSatisfiesExpression(n)) {
@@ -125,83 +147,101 @@ function isReference(node) {
   return true;
 }
 
+/**
+ * True if an identifier refers to the runtime global of that name: no symbol at all, or a symbol declared only
+ * ambiently (lib, @types/node, or `declare` in our own code, which creates no runtime binding). A local variable,
+ * parameter, import or destructured property with the same name is not the global.
+ */
+function isGlobalReference(node) {
+  const symbol = checker.getSymbolAtLocation(node);
+  if (!symbol || !symbol.declarations || symbol.declarations.length === 0) return true;
+  return symbol.declarations.every((d) => d.getSourceFile().isDeclarationFile || (d.flags & ts.NodeFlags.Ambient) !== 0);
+}
+
 /** True if `node` (a process reference) is the receiver of a .env / ['env'] read. */
 function isProcessEnvRead(node) {
   const parent = node.parent;
   return (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === node && memberName(parent) === 'env';
 }
 
+/** If `decl` sits inside a VitestUtils loader member declared in the vitest package, that member's name. */
+function vitestLoaderOf(decl) {
+  if (!VITEST_PACKAGE.test(toPosix(decl.getSourceFile().fileName))) return undefined;
+  for (let n = decl; n; n = n.parent) {
+    if ((ts.isMethodSignature(n) || ts.isPropertySignature(n)) && ts.isInterfaceDeclaration(n.parent) && n.parent.name.text === 'VitestUtils') {
+      const name = n.name && ts.isIdentifier(n.name) ? n.name.text : undefined;
+      return name !== undefined && VI_LOADERS.has(name) ? name : undefined;
+    }
+  }
+  return undefined;
+}
+
+/** The Vitest loader an expression evaluates to (vi.mock, vitest.mock, an alias of either), by its type. */
+function vitestLoaderAt(node) {
+  const declarations = checker.getTypeAtLocation(node).getSymbol()?.declarations ?? [];
+  for (const d of declarations) {
+    const name = vitestLoaderOf(d);
+    if (name !== undefined) return name;
+  }
+  return undefined;
+}
+
 /**
  * Scans one source file. Returns
  *   problems: `file:line: problem` strings for imports the boundary rules cannot check;
- *   viEdges:  { file, line, method, specifier } for literal vitest loader calls, to be checked against the rules.
- * Everywhere: import() and free require() calls take exactly one bare string literal, and require is used only so;
- *   vitest loaders take a bare string literal and vi is used only as vi.<method>.
+ *   viEdges:  { file, line, method, specifier } for Vitest loader calls, to be checked against the rules.
+ * Everywhere: import() takes exactly one bare string literal; the global require is only called directly with one;
+ *   Vitest loaders are only called directly, with a bare string literal or a literal import('...') first argument.
  * In packages (apps may load anything): no import.meta.resolve, no createRequire, no loader members on any receiver,
- *   no x.constructor.constructor chains, and no references to process (except process.env reads), globalThis,
- *   global, module, eval or Function.
+ *   no x.constructor.constructor chains, and no references to the globals process (except process.env reads),
+ *   globalThis, global, module, eval or Function.
  */
 function scan(file) {
-  const text = readFileSync(file, 'utf8');
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const source = program.getSourceFile(resolve(file));
+  if (!source) throw new Error(`check-boundaries: ${file} is not in the TypeScript program`);
   const inPackage = file.startsWith('packages/');
   const problems = [];
   const viEdges = [];
   const lineOf = (node) => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
   const report = (node, problem) => problems.push(`${file}:${lineOf(node)}: ${problem}`);
-  const literalCall = (call) => call.arguments.length === 1 && ts.isStringLiteral(call.arguments[0]);
-
-  // Local names bound to vitest's vi: the global `vi`, plus `import { vi as v } from 'vitest'`.
-  const viNames = new Set(['vi']);
-  for (const statement of source.statements) {
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
-    if (statement.moduleSpecifier.text !== 'vitest') continue;
-    const bindings = statement.importClause?.namedBindings;
-    if (bindings && ts.isNamedImports(bindings)) {
-      for (const el of bindings.elements) if ((el.propertyName ?? el.name).text === 'vi') viNames.add(el.name.text);
-    }
-  }
-  // vi itself: a bound name, or any `<expr>.vi` (namespace import, dynamic import of vitest).
-  const isVi = (n) => {
-    n = unwrap(n);
-    return (ts.isIdentifier(n) && viNames.has(n.text)) || (ts.isPropertyAccessExpression(n) && n.name.text === 'vi');
-  };
+  const isLiteralImport = (n) =>
+    ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword && n.arguments.length === 1 && ts.isStringLiteral(n.arguments[0]);
 
   const visit = (node) => {
-    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && !literalCall(node)) {
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && !isLiteralImport(node)) {
       report(node, 'import() must take a single plain string literal so the boundary rules can check it');
     }
 
-    // require: only free references count; permissions.require or { require: true } are ordinary property names.
-    if (ts.isIdentifier(node) && node.text === 'require' && isReference(node)) {
+    const isExpressionRef =
+      (ts.isIdentifier(node) && isReference(node)) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
+
+    // The global require, only: const { require } = permissions is a local binding.
+    if (ts.isIdentifier(node) && node.text === 'require' && isReference(node) && isGlobalReference(node)) {
       const call = node.parent;
       const isCallee = ts.isCallExpression(call) && call.expression === node;
-      if (!isCallee || !literalCall(call)) {
+      if (!isCallee || call.arguments.length !== 1 || !ts.isStringLiteral(call.arguments[0])) {
         report(node, 'require must be called directly with a single plain string literal');
       }
     }
 
-    // Vitest loaders.
-    const name = memberName(node);
-    if (name !== undefined && VI_LOADERS.has(name) && !ts.isBindingElement(node) && isVi(node.expression)) {
+    // Vitest loaders, found by type: vi.mock, vitest.mock, a renamed import, an alias or a destructured copy.
+    const loader = isExpressionRef ? vitestLoaderAt(node) : undefined;
+    if (loader !== undefined) {
       const call = node.parent;
       const isCallee = ts.isCallExpression(call) && call.expression === node;
       const first = isCallee ? call.arguments[0] : undefined;
-      if (!isCallee || !first || !ts.isStringLiteral(first) || !ts.isPropertyAccessExpression(node)) {
-        report(node, `vi.${name} must be called as vi.${name}('<plain string literal>', ...) so the boundary rules can check it`);
+      if (first && ts.isStringLiteral(first)) {
+        viEdges.push({ file, line: lineOf(node), method: loader, specifier: first.text });
+      } else if (first && isLiteralImport(first)) {
+        // vi.mock(import('./x.js'), ...): the typed form. The inner import() is also an ordinary cruised edge.
+        viEdges.push({ file, line: lineOf(node), method: loader, specifier: first.arguments[0].text });
       } else {
-        viEdges.push({ file, line: lineOf(node), method: name, specifier: first.text });
+        report(node, `vi.${loader} must be called directly with a plain string literal or import('<literal>') so the boundary rules can check it`);
       }
-    } else if (name !== undefined && VI_ONLY_NAMES.has(name)) {
-      report(node, `${name} may only be called as vi.${name}('<plain string literal>', ...)`);
-    }
-    // vi may only be the receiver of a property access (vi.fn(), vi.mock('x')), never aliased or indexed.
-    const isViNode = (ts.isIdentifier(node) && viNames.has(node.text) && isReference(node)) || (ts.isPropertyAccessExpression(node) && node.name.text === 'vi');
-    if (isViNode && !(ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node)) {
-      report(node, 'vi may only be used as vi.<method>(...); aliasing or indexing it hides module loads');
     }
 
     if (inPackage) {
+      const name = memberName(node);
       if (name !== undefined && LOADER_MEMBERS.has(name)) {
         report(node, `${name} is not allowed in packages: it loads code or built-ins the boundary rules cannot check`);
       }
@@ -209,7 +249,7 @@ function scan(file) {
       if (name === 'constructor' && !ts.isBindingElement(node) && memberName(unwrap(node.expression)) === 'constructor') {
         report(node, 'constructor.constructor is not allowed in packages: it reaches Function, which runs code from strings');
       }
-      if (ts.isIdentifier(node) && RUNTIME_GLOBALS.has(node.text) && isReference(node)) {
+      if (ts.isIdentifier(node) && RUNTIME_GLOBALS.has(node.text) && isReference(node) && isGlobalReference(node)) {
         if (!(node.text === 'process' && isProcessEnvRead(node))) {
           const allowed = node.text === 'process' ? ' (only process.env reads are)' : '';
           report(node, `${node.text} is not allowed in packages${allowed}: it reaches loaders the boundary rules cannot check`);
@@ -234,7 +274,7 @@ function scan(file) {
 }
 
 const scans = [...onDisk].sort().map(scan);
-const uncheckable = scans.flatMap((s) => s.problems);
+const uncheckable = [...new Set(scans.flatMap((s) => s.problems))];
 const viEdges = scans.flatMap((s) => s.viEdges);
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -242,13 +282,6 @@ const viEdges = scans.flatMap((s) => s.viEdges);
 
 // Resolve the way dependency-cruiser does for our sources: tsconfig.depcruise.json (paths to src), symlinks
 // followed into pnpm's store, node built-ins reported without the node: prefix as core modules.
-const tsconfig = ts.getParsedCommandLineOfConfigFile('tsconfig.depcruise.json', {}, {
-  ...ts.sys,
-  onUnRecoverableConfigFileDiagnostic: (d) => {
-    throw new Error(ts.flattenDiagnosticMessageText(d.messageText, '\n'));
-  },
-});
-
 function resolveSpecifier(specifier, fromFile) {
   if (isBuiltin(specifier)) return { resolved: specifier.replace(/^node:/, ''), core: true, couldNotResolve: false };
   const result = ts.resolveModuleName(specifier, resolve(fromFile), tsconfig.options, ts.sys, undefined, undefined, ts.ModuleKind.ESNext);
