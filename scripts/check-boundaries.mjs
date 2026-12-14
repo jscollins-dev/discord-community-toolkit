@@ -97,11 +97,17 @@ if (!vitestTypesLoaded) {
   process.exit(1);
 }
 
-// Members that load modules or native code without an import edge. Rejected in packages on any receiver,
-// whether reached as obj.name, obj['name'] or destructured ({ name } = obj).
+// Members that load modules or native code without an import edge. Rejected in packages (tests included) when the
+// receiver is Node's process or module object or node:module's Module, whether reached as obj.name, obj['name'] or
+// destructured ({ name } = obj). The same name on an ordinary object (options.binding) is fine.
 const LOADER_MEMBERS = new Set(['getBuiltinModule', 'binding', '_linkedBinding', 'dlopen', '_load', '_resolveFilename']);
-// Globals that lead to those loaders or run code from strings. Packages may not reference them, except process.env
-// reads; apps may. Only the real globals count: a local binding with the same name is ordinary code.
+// The @types/node types of those receivers: NodeJS.Process, NodeJS.Module / NodeModule, and node:module's Module.
+const RUNTIME_RECEIVER_TYPES = new Set(['Process', 'Module', 'NodeModule']);
+const RUNTIME_RECEIVER_GLOBALS = new Set(['process', 'module']);
+const NODE_TYPES_PACKAGE = /\/node_modules\/(\.pnpm\/@types\+node@[^/]+\/node_modules\/)?@types\/node\//;
+// Globals that lead to those loaders or run code from strings. Non-test package code may not reference them, except
+// process.env reads; tests and apps may (they run in Node and use process.cwd() and the like). Only the real globals
+// count: a local binding with the same name is ordinary code.
 const RUNTIME_GLOBALS = new Set(['process', 'globalThis', 'global', 'module', 'eval', 'Function']);
 // Vitest helpers that load or replace a module by specifier: members of Vitest's VitestUtils (the type of both
 // `vi` and `vitest`).
@@ -158,6 +164,32 @@ function isGlobalReference(node) {
   return symbol.declarations.every((d) => d.getSourceFile().isDeclarationFile || (d.flags & ts.NodeFlags.Ambient) !== 0);
 }
 
+/** True if a type is Node's process or module object, or node:module's Module class, as @types/node declares them. */
+function isNodeRuntimeType(type) {
+  const symbol = type.getSymbol();
+  if (!symbol || !RUNTIME_RECEIVER_TYPES.has(symbol.getName())) return false;
+  return (symbol.declarations ?? []).some((d) => NODE_TYPES_PACKAGE.test(toPosix(d.getSourceFile().fileName)));
+}
+
+/**
+ * True if a loader member access (obj.name, obj['name'], or a { name } destructuring element) reads from Node's
+ * process/module object or Module. Casts are looked through ((process as any).binding), and the global process
+ * and module identifiers count even if their type could not be resolved.
+ */
+function isRuntimeLoaderReceiver(node) {
+  let receiver;
+  if (ts.isBindingElement(node)) {
+    const declaration = node.parent.parent;
+    receiver = ts.isVariableDeclaration(declaration) && declaration.initializer ? unwrap(declaration.initializer) : undefined;
+    if (isNodeRuntimeType(checker.getTypeAtLocation(node.parent))) return true;
+  } else {
+    receiver = unwrap(node.expression);
+  }
+  if (!receiver) return false;
+  if (isNodeRuntimeType(checker.getTypeAtLocation(receiver))) return true;
+  return ts.isIdentifier(receiver) && RUNTIME_RECEIVER_GLOBALS.has(receiver.text) && isGlobalReference(receiver);
+}
+
 /** True if `node` (a process reference) is the receiver of a .env / ['env'] read. */
 function isProcessEnvRead(node) {
   const parent = node.parent;
@@ -192,14 +224,16 @@ function vitestLoaderAt(node) {
  *   viEdges:  { file, line, method, specifier } for Vitest loader calls, to be checked against the rules.
  * Everywhere: import() takes exactly one bare string literal; the global require is only called directly with one;
  *   Vitest loaders are only called directly, with a bare string literal or a literal import('...') first argument.
- * In packages (apps may load anything): no import.meta.resolve, no createRequire, no loader members on any receiver,
- *   no x.constructor.constructor chains, and no references to the globals process (except process.env reads),
- *   globalThis, global, module, eval or Function.
+ * In packages, tests included (apps may load anything): no import.meta.resolve, no createRequire, no loader members
+ *   on process / module / Module, and no x.constructor.constructor chains.
+ * In non-test package code only: no references to the globals process (except process.env reads), globalThis,
+ *   global, module, eval or Function.
  */
 function scan(file) {
   const source = program.getSourceFile(resolve(file));
   if (!source) throw new Error(`check-boundaries: ${file} is not in the TypeScript program`);
   const inPackage = file.startsWith('packages/');
+  const isTest = file.endsWith('.test.ts');
   const problems = [];
   const viEdges = [];
   const lineOf = (node) => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
@@ -242,14 +276,14 @@ function scan(file) {
 
     if (inPackage) {
       const name = memberName(node);
-      if (name !== undefined && LOADER_MEMBERS.has(name)) {
+      if (name !== undefined && LOADER_MEMBERS.has(name) && isRuntimeLoaderReceiver(node)) {
         report(node, `${name} is not allowed in packages: it loads code or built-ins the boundary rules cannot check`);
       }
       // x.constructor.constructor is Function; a single .constructor (error.constructor) is ordinary code.
       if (name === 'constructor' && !ts.isBindingElement(node) && memberName(unwrap(node.expression)) === 'constructor') {
         report(node, 'constructor.constructor is not allowed in packages: it reaches Function, which runs code from strings');
       }
-      if (ts.isIdentifier(node) && RUNTIME_GLOBALS.has(node.text) && isReference(node) && isGlobalReference(node)) {
+      if (!isTest && ts.isIdentifier(node) && RUNTIME_GLOBALS.has(node.text) && isReference(node) && isGlobalReference(node)) {
         if (!(node.text === 'process' && isProcessEnvRead(node))) {
           const allowed = node.text === 'process' ? ' (only process.env reads are)' : '';
           report(node, `${node.text} is not allowed in packages${allowed}: it reaches loaders the boundary rules cannot check`);
