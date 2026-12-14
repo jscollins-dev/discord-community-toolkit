@@ -1,0 +1,15 @@
+{
+  "name": "@dctk/moderation",
+  "version": "0.0.0",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "description": "Moderation actions and cases: warn, timeout, kick, ban with required reasons. Shell for now: interfaces and fixtures. Depends only on @dctk/core.",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
+  },
+  "files": ["dist"],
+  "dependencies": {
+    "@dctk/core": "workspace:*"
+  }
+}

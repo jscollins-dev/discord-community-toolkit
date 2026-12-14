@@ -1,0 +1,16 @@
+{
+  "name": "@dctk/config",
+  "version": "0.0.0",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "description": "Config and blueprint schemas with validation. Example config and blueprint use placeholder IDs.",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./examples": { "types": "./dist/examples.d.ts", "default": "./dist/examples.js" }
+  },
+  "files": ["dist"],
+  "dependencies": {
+    "zod": "4.6.7"
+  }
+}
