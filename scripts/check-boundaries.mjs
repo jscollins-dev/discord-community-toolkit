@@ -12,12 +12,17 @@ import ts from 'typescript';
 
 const ROOTS = ['packages', 'apps'];
 
+// .ts is the only source type we scan and cruise. Anything else under src (.mts, .cts, .tsx, .js, a symlink,
+// a stray file) could be compiled or loaded without being checked, so it fails the gate instead.
+const nonTsEntries = [];
+
 function tsFilesUnder(dir) {
   const files = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) files.push(...tsFilesUnder(path));
     else if (entry.isFile() && path.endsWith('.ts')) files.push(path);
+    else nonTsEntries.push(path.split('\\').join('/'));
   }
   return files;
 }
@@ -51,11 +56,56 @@ const checked = new Set(modules.map((m) => m.source).filter((s) => /^(packages|a
 const missing = [...onDisk].filter((f) => !checked.has(f)).sort();
 const unexpected = [...checked].filter((f) => !onDisk.has(f)).sort();
 
+// Members that load modules or native code without an import edge. Rejected in packages on any receiver,
+// whether reached as obj.name, obj['name'] or destructured ({ name } = obj).
+const LOADER_MEMBERS = new Set(['getBuiltinModule', 'binding', '_linkedBinding', 'dlopen', '_load', '_resolveFilename', 'constructor']);
+// Globals that lead to those loaders (or run code from strings). Packages use none of them; apps may.
+const RUNTIME_GLOBALS = new Set(['process', 'globalThis', 'global', 'module', 'eval', 'Function']);
+
+/** Name of the member a node accesses, if it is a member access or destructuring key; otherwise undefined. */
+function memberName(node) {
+  const text = (n) => (n && (ts.isIdentifier(n) || ts.isStringLiteralLike(n)) ? n.text : undefined);
+  if (ts.isPropertyAccessExpression(node)) return text(node.name);
+  if (ts.isElementAccessExpression(node)) return text(node.argumentExpression);
+  if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)) return text(node.propertyName ?? node.name);
+  return undefined;
+}
+
+function isLoaderMember(node) {
+  const name = memberName(node);
+  return name !== undefined && LOADER_MEMBERS.has(name);
+}
+
+/** True if an identifier is a value or type reference, not a property name or declaration key. */
+function isReference(node) {
+  const parent = node.parent;
+  if (ts.isPropertyAccessExpression(parent) && parent.name === node) return false;
+  if (ts.isQualifiedName(parent) && parent.right === node) return false;
+  if (ts.isBindingElement(parent) && parent.propertyName === node) return false;
+  if (
+    (ts.isPropertyAssignment(parent) ||
+      ts.isPropertyDeclaration(parent) ||
+      ts.isPropertySignature(parent) ||
+      ts.isMethodDeclaration(parent) ||
+      ts.isMethodSignature(parent) ||
+      ts.isGetAccessorDeclaration(parent) ||
+      ts.isSetAccessorDeclaration(parent) ||
+      ts.isEnumMember(parent)) &&
+    parent.name === node
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Imports dependency-cruiser cannot see, as `file:line: problem` strings.
  * Everywhere: import() and require() must take exactly one bare string literal (no parentheses, concatenation
  * or template literal), and `require` may not be used except as such a call.
- * In packages (apps may load anything): no import.meta.resolve and no createRequire.
+ * In packages (apps may load anything): no import.meta.resolve, no createRequire, no loader members
+ * (process.getBuiltinModule, process.binding, process.dlopen, Module._load, x.constructor, ...) on any receiver,
+ * and no references to process, globalThis, global, module, eval or Function.
+ * This is a syntactic gate, not a sandbox: it closes the routes we know of, and review still matters.
  */
 function findUncheckableImports(file) {
   const text = readFileSync(file, 'utf8');
@@ -80,6 +130,12 @@ function findUncheckableImports(file) {
       }
     }
     if (inPackage) {
+      if (isLoaderMember(node)) {
+        report(node, `${memberName(node)} is not allowed in packages: it loads code or built-ins the boundary rules cannot check`);
+      }
+      if (ts.isIdentifier(node) && RUNTIME_GLOBALS.has(node.text) && isReference(node)) {
+        report(node, `${node.text} is not allowed in packages: it reaches loaders the boundary rules cannot check`);
+      }
       if (
         ts.isPropertyAccessExpression(node) &&
         ts.isMetaProperty(node.expression) &&
@@ -101,6 +157,11 @@ function findUncheckableImports(file) {
 const uncheckable = [...onDisk].sort().flatMap(findUncheckableImports);
 
 let failed = false;
+if (nonTsEntries.length > 0) {
+  console.error(`✖ ${nonTsEntries.length} file(s) under src are not .ts; only .ts sources are scanned and cruised:`);
+  for (const f of nonTsEntries.sort()) console.error(`    ${f}`);
+  failed = true;
+}
 if (uncheckable.length > 0) {
   console.error(`✖ ${uncheckable.length} import(s) the boundary rules cannot check:`);
   for (const p of uncheckable) console.error(`    ${p}`);
