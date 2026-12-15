@@ -5,9 +5,9 @@
  *
  * Uses the in-memory store, so nothing survives a restart: for trying the toolkit, not for production.
  */
-import { evaluateMessage, type AutomodRule } from '@dctk/automod';
+import { initialAutomodState, runAutomod, type AutomodState } from '@dctk/automod';
 import { exampleConfig } from '@dctk/config/examples';
-import { killSwitchOf, systemClock, type Effect } from '@dctk/core';
+import { killSwitchOf, type Effect, type MemberJoined, type MessageCreated } from '@dctk/core';
 import { createMemoryStore } from '@dctk/core/testing';
 import {
   attachGatewayEvents,
@@ -26,7 +26,8 @@ if (!token) {
 }
 
 const config = exampleConfig;
-const rules: readonly AutomodRule[] = []; // Phase 1 adds the real rules.
+// In memory: a restart only resets the automod windows.
+let automodState: AutomodState = initialAutomodState;
 const store = createMemoryStore();
 const gateway = createGatewayClient(config);
 const executor = createExecutor({
@@ -44,9 +45,14 @@ const runAutomated = async (effects: readonly Effect[]) => {
   const result = await executor.execute(effects, 'automated');
   for (const o of result.outcomes) if (o.error !== undefined) console.error(formatSafeError(safeError(`automod effect ${o.effect.kind}`, o.error)));
 };
+const automod = (event: MessageCreated | MemberJoined) => {
+  const result = runAutomod(automodState, event, config, new Date());
+  automodState = result.state;
+  return runAutomated(result.effects);
+};
 attachGatewayEvents(gateway.client, config, {
-  onMessageCreated: (event) => runAutomated(evaluateMessage(rules, event, { config, clock: systemClock })),
-  onMemberJoined: (event) => runAutomated(rules.flatMap((rule) => rule.onMemberJoined?.(event, { config, clock: systemClock }) ?? [])),
+  onMessageCreated: automod,
+  onMemberJoined: automod,
 });
 
 const readyz = await startReadyz({

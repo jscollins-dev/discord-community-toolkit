@@ -4,7 +4,7 @@
   "private": true,
   "license": "GPL-3.0-only",
   "type": "module",
-  "description": "Automod rules: message and join events in, effects out. Shell for now: interfaces and fixtures. Depends only on @dctk/core.",
+  "description": "Automod rules over event metadata (joins, posting rate, mention counts): staff alerts only, no punitive effects. Depends only on @dctk/core.",
   "exports": {
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
   },
