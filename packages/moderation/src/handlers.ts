@@ -138,9 +138,8 @@ function memberAction(event: CommandInvoked, ctx: Ctx, reason: string, describe:
     userId: target.userId,
     text: `${action.dmText}\nReason: ${quiet(reason)}`,
   });
-  // A warn has no Discord action: the case is the action, so its DM waits for the case and is not recorded on it
-  // (the executor sends a case's dmKey DM before the case itself).
-  const dmOnCase = sendDm && actionKey !== undefined;
+  // A warn has no Discord action: the case is the action, so its DM comes after the case and depends on it. The
+  // case still names the DM (dmKey); the executor writes the DM's outcome onto the case once the DM has run.
 
   const effects: Effect[] = [];
   if (sendDm && action.dmTiming === 'before') effects.push(dm());
@@ -156,7 +155,7 @@ function memberAction(event: CommandInvoked, ctx: Ctx, reason: string, describe:
       ...(action.expiresAt ? { expiresAt: action.expiresAt } : {}),
       metadata: { ...action.metadata, ...(sendDm ? {} : { dm: 'skipped' }) },
       summary: `${action.label} ${user(target.userId)}`,
-      ...(dmOnCase ? { dmKey } : {}),
+      ...(sendDm ? { dmKey } : {}),
       ...(actionKey ? { dependsOn: actionKey } : {}),
     }),
   );

@@ -20,6 +20,8 @@ async function execute(store: MemoryStore, effects: readonly Effect[], mode: Exe
   const plan = planEffects(effects, { mode, origin });
   const status = new Map<string, Status>();
   const details = new Map<string, unknown>();
+  /** DM outcome by case number, for a DM that ran after the case naming it (a warn): what the executor persists. */
+  const dmOnCase = new Map<number, 'sent' | 'failed' | 'skipped'>();
   for (const effect of plan.run) {
     if (effect.dependsOn !== undefined && !satisfies(status.get(effect.dependsOn))) {
       status.set(effect.idempotencyKey, 'skipped');
@@ -29,8 +31,14 @@ async function execute(store: MemoryStore, effects: readonly Effect[], mode: Exe
     status.set(effect.idempotencyKey, result);
     details.set(effect.idempotencyKey, detail);
   }
+  for (const effect of plan.run) {
+    if (effect.kind !== 'recordCase' || effect.dmKey === undefined) continue;
+    const created = details.get(effect.idempotencyKey) as { caseNumber: number } | undefined;
+    const dm = status.get(effect.dmKey);
+    if (created) dmOnCase.set(created.caseNumber, dm === 'applied' ? 'sent' : dm === undefined || dm === 'skipped' ? 'skipped' : 'failed');
+  }
   const applied = plan.run.filter((e) => status.get(e.idempotencyKey) === 'applied');
-  return { plan, status, details, applied };
+  return { plan, status, details, applied, dmOnCase };
 }
 
 async function apply(store: MemoryStore, e: Effect): Promise<[Status, unknown?]> {
@@ -213,6 +221,9 @@ describe('member actions', () => {
     const order = async (name: string, options: Record<string, string>) =>
       (await run(command(name, { ...options, reason: 'x' }))).effects.map((e) => (e.kind === 'notifyUser' ? `dm${e.dependsOn ? `<${e.dependsOn.split(':')[1]}` : ''}` : e.kind));
     expect(await order('warn', { user: ids.member })).toEqual(['recordCase', 'dm<case']);
+    const warn = await run(command('warn', { user: ids.member, reason: 'x' }));
+    expect(warn.effects[0]).toMatchObject({ kind: 'recordCase', dmKey: 'interaction-1:dm' });
+    expect(warn.effects[0]).not.toHaveProperty('dependsOn');
     expect(await order('timeout', { user: ids.member, duration: '1h' })).toEqual(['timeoutMember', 'dm<timeout', 'recordCase']);
     expect(await order('untimeout', { user: ids.member })).toEqual(['untimeoutMember', 'dm<untimeout', 'recordCase']);
     expect(await order('kick', { user: ids.member })).toEqual(['dm', 'kickMember', 'recordCase']);
@@ -224,6 +235,15 @@ describe('member actions', () => {
       const dm = (await run(command(name, { user: ids.member, reason: 'x' }))).effects[0];
       expect(dm && dm.kind === 'notifyUser' ? dm.text : '').toMatch(wording);
     }
+  });
+
+  it('a warn’s DM runs after its case, and its outcome lands on that case', async () => {
+    const store = createMemoryStore();
+    const result = await run(command('warn', { user: ids.member, reason: 'spam' }), config, store);
+    const { status, dmOnCase } = await execute(store, result.effects);
+    expect(status.get('interaction-1:case')).toBe('applied');
+    expect(status.get('interaction-1:dm')).toBe('applied');
+    expect(dmOnCase.get(1)).toBe('sent');
   });
 
   it('a warn’s DM is skipped when its case is not recorded', async () => {
