@@ -3,6 +3,8 @@ import type { EffectKind } from './effects.js';
 import type { Snowflake } from './events.js';
 import type {
   CaseRecord,
+  CaseType,
+  DmStatus,
   EscalationCase,
   KillSwitchChange,
   KillSwitchResult,
@@ -24,6 +26,12 @@ export interface Clock {
 
 export const systemClock: Clock = { now: () => new Date() };
 
+/** The @everyone permissions a channel lock changes. */
+export const CHANNEL_LOCK_PERMISSIONS = ['SendMessages', 'SendMessagesInThreads', 'CreatePublicThreads', 'CreatePrivateThreads'] as const;
+export type ChannelLockPermission = (typeof CHANNEL_LOCK_PERMISSIONS)[number];
+/** What @everyone's overwrite held for each lock permission. */
+export type ChannelLockState = Readonly<Record<ChannelLockPermission, 'allow' | 'deny' | 'inherit'>>;
+
 /** A message the bot posts in a staff channel: text and, optionally, buttons. Mentions never ping. */
 export interface BotMessage {
   readonly content: string;
@@ -43,8 +51,13 @@ export interface DiscordPort {
   unbanMember(input: { guildId: Snowflake; userId: Snowflake; reason: string }): Promise<void>;
   /** 0 turns slowmode off. */
   setSlowmode(input: { guildId: Snowflake; channelId: Snowflake; seconds: number; reason: string }): Promise<void>;
-  /** Locked: @everyone may not send messages in the channel. Unlocked: that overwrite is removed. */
-  setChannelLock(input: { guildId: Snowflake; channelId: Snowflake; locked: boolean; reason: string }): Promise<void>;
+  /**
+   * Locking denies @everyone the CHANNEL_LOCK_PERMISSIONS and returns what @everyone's overwrite held for them
+   * before. Unlocking puts `restore` back (from the lock's case), so a channel that was read-only stays read-only.
+   */
+  setChannelLock(
+    input: { guildId: Snowflake; channelId: Snowflake; reason: string } & ({ locked: true } | { locked: false; restore: ChannelLockState }),
+  ): Promise<ChannelLockState>;
   /**
    * A direct message about something in this guild. The adapter names the guild in it, since handlers do not know
    * its name. Throws when the member does not accept DMs from the bot.
@@ -105,6 +118,14 @@ export interface Store {
   getCase(guildId: Snowflake, caseNumber: number): Promise<CaseRecord | undefined>;
   /** Newest first. */
   listCases(guildId: Snowflake, targetUserId: Snowflake, limit: number): Promise<readonly CaseRecord[]>;
+  /**
+   * Sets metadata.dm on a case that was recorded before its DM was sent (a warn: case first, then the DM that tells
+   * the member its number). Executor use. SQL:
+   *   UPDATE mod_cases SET metadata = jsonb_set(metadata, '{dm}', to_jsonb($3::text)) WHERE guild_id = $1 AND case_number = $2
+   */
+  setCaseDm(guildId: Snowflake, caseNumber: number, dm: DmStatus): Promise<void>;
+  /** The newest case of one of these types on this channel, such as the last lock or unlock. Executor use. */
+  latestChannelCase(guildId: Snowflake, channelId: Snowflake, types: readonly CaseType[]): Promise<CaseRecord | undefined>;
 
   /**
    * Files a report, rechecking intake inside the same transaction: muted, then the reporter's cooldown (duplicates

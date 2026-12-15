@@ -14,7 +14,8 @@ import {
   createDiscordJsPort,
   createExecutor,
   createGatewayClient,
-  errorSummary,
+  formatSafeError,
+  safeError,
   startReadyz,
 } from '@dctk/discord-node';
 
@@ -39,7 +40,7 @@ const executor = createExecutor({
 // Metadata only for the configured guild; message text only if the config opts in, never stored.
 const runAutomated = async (effects: readonly Effect[]) => {
   const result = await executor.execute(effects, 'automated');
-  for (const o of result.outcomes) if (o.error !== undefined) console.error(`effect ${o.effect.kind}:`, errorSummary(o.error));
+  for (const o of result.outcomes) if (o.error !== undefined) console.error(formatSafeError(safeError(`automod effect ${o.effect.kind}`, o.error)));
 };
 attachGatewayEvents(gateway.client, config, {
   onMessageCreated: (event) => runAutomated(evaluateMessage(rules, event, { config, clock: systemClock })),

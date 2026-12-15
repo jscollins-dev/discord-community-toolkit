@@ -14,10 +14,18 @@ import {
   type InteractionContext,
   type MemberFacts,
 } from '@dctk/core';
-import { ApplicationCommandOptionType, MessageFlags, type Interaction } from 'discord.js';
+import {
+  ApplicationCommandOptionType,
+  MessageFlags,
+  RESTJSONErrorCodes,
+  Routes,
+  type APIGuildMember,
+  type ChatInputCommandInteraction,
+  type Interaction,
+} from 'discord.js';
 import { modalJson } from './components.js';
 import type { ExecutionResult, Executor } from './executor.js';
-import { errorSummary } from './gateway-events.js';
+import { consoleErrorLogger, safeError, type ErrorLogger } from './log.js';
 
 // ---------------------------------------------------------------------------------------------------------------
 // The parts of discord.js interactions the adapter reads. A cached-guild interaction satisfies these.
@@ -33,15 +41,11 @@ export interface GuildMemberLike {
   readonly roles: RolesLike;
 }
 
-/** A member resolved from a command option, where discord.js may only have the raw API data. */
-type ResolvedMemberLike = GuildMemberLike | { readonly roles: readonly string[] };
-
 export interface CommandOptionLike {
   readonly name: string;
   readonly type: ApplicationCommandOptionType;
   readonly value?: string | number | boolean;
   readonly user?: { readonly id: string; readonly bot: boolean };
-  readonly member?: ResolvedMemberLike | null;
   readonly options?: readonly CommandOptionLike[];
 }
 
@@ -51,12 +55,7 @@ export interface InteractionBaseLike {
   readonly channelId: string | null;
   readonly createdAt: Date;
   readonly member: GuildMemberLike;
-  readonly guild: {
-    readonly id: string;
-    readonly ownerId: string;
-    readonly roles: { readonly cache: { get(id: string): { readonly position: number } | undefined } };
-    readonly members: { readonly me: GuildMemberLike | null };
-  };
+  readonly guild: { readonly id: string; readonly ownerId: string };
   readonly client: { readonly user: { readonly id: string } };
 }
 
@@ -69,12 +68,55 @@ export interface ComponentInteractionLike extends InteractionBaseLike {
   readonly customId: string;
 }
 
+/**
+ * Fresh facts for hierarchy checks. Each answer is undefined when it could not be confirmed; the adapter then marks
+ * the member's facts incomplete, and handlers refuse.
+ */
+export interface MemberLookup {
+  /** The member's roles as Discord holds them now, or not a member. */
+  member(userId: string): Promise<{ readonly inGuild: false } | { readonly inGuild: true; readonly roleIds: readonly string[] } | undefined>;
+  rolePosition(roleId: string): Promise<number | undefined>;
+  botHighestRolePosition(): Promise<number | undefined>;
+}
+
+/** MemberLookup over discord.js: the member from the REST API (not the cache), role positions from the guild. */
+export function discordMemberLookup(interaction: ChatInputCommandInteraction<'cached'>): MemberLookup {
+  const guild = interaction.guild;
+  return {
+    async member(userId) {
+      try {
+        const raw = (await interaction.client.rest.get(Routes.guildMember(guild.id, userId))) as APIGuildMember;
+        return { inGuild: true, roleIds: raw.roles };
+      } catch (error) {
+        const code = (error as { code?: unknown }).code;
+        if (code === RESTJSONErrorCodes.UnknownMember || code === RESTJSONErrorCodes.UnknownUser) return { inGuild: false };
+        return undefined;
+      }
+    },
+    async rolePosition(roleId) {
+      const cached = guild.roles.cache.get(roleId);
+      if (cached) return cached.position;
+      const fetched = await guild.roles.fetch(roleId).catch(() => null);
+      return fetched?.position;
+    },
+    async botHighestRolePosition() {
+      const me = guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
+      return me?.roles.highest.position;
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Normalization
 
-/** Role IDs without @everyone, whose ID is the guild's. */
+/**
+ * Every role ID the interaction carried, without @everyone (whose ID is the guild's). discord.js keeps the raw list
+ * in GuildMember._roles; its roles.cache drops roles that are not in the guild's role cache.
+ */
 function roleIdsOf(member: GuildMemberLike, guildId: string): string[] {
-  return [...member.roles.cache.keys()].filter((id) => id !== guildId);
+  const raw = (member as unknown as { _roles?: unknown })._roles;
+  const ids = Array.isArray(raw) && raw.every((id) => typeof id === 'string') ? (raw as string[]) : [...member.roles.cache.keys()];
+  return [...new Set(ids)].filter((id) => id !== guildId);
 }
 
 function actorOf(interaction: InteractionBaseLike): ActorFacts {
@@ -85,29 +127,28 @@ function actorOf(interaction: InteractionBaseLike): ActorFacts {
   };
 }
 
-function memberFacts(option: CommandOptionLike, guild: InteractionBaseLike['guild']): MemberFacts {
-  const user = option.user;
-  const userId = user?.id ?? String(option.value);
-  const member = option.member ?? undefined;
-  if (!member) return { userId, roleIds: [], highestRolePosition: 0, isBot: user?.bot ?? false, inGuild: false };
-  if (Array.isArray(member.roles)) {
-    // Raw API member: positions come from the guild's role cache.
-    const roleIds = (member.roles as readonly string[]).filter((id) => id !== guild.id);
-    const highest = Math.max(0, ...roleIds.map((id) => guild.roles.cache.get(id)?.position ?? 0));
-    return { userId, roleIds, highestRolePosition: highest, isBot: user?.bot ?? false, inGuild: true };
-  }
-  const full = member as GuildMemberLike;
-  return {
-    userId,
-    roleIds: roleIdsOf(full, guild.id),
-    highestRolePosition: full.roles.highest.position,
-    isBot: user?.bot ?? false,
-    inGuild: true,
-  };
+/** Facts for a target the adapter could not pin down: every hierarchy check refuses them. */
+function unknownFacts(userId: string, roleIds: readonly string[], isBot: boolean): MemberFacts {
+  return { userId, roleIds, highestRolePosition: Number.MAX_SAFE_INTEGER, isBot, inGuild: true, incomplete: true };
 }
 
-/** A chat-input interaction as a command.invoked event, with member facts for every user option. */
-export function toCommandInvoked(interaction: CommandInteractionLike): CommandInvoked {
+async function memberFacts(option: CommandOptionLike, guildId: string, lookup: MemberLookup): Promise<MemberFacts> {
+  const userId = option.user?.id ?? String(option.value);
+  const isBot = option.user?.bot ?? false;
+  const member = await lookup.member(userId).catch(() => undefined);
+  if (!member || !option.user) return unknownFacts(userId, member?.inGuild ? member.roleIds : [], isBot);
+  if (!member.inGuild) return { userId, roleIds: [], highestRolePosition: 0, isBot, inGuild: false };
+  const roleIds = [...new Set(member.roleIds)].filter((id) => id !== guildId);
+  const positions = await Promise.all(roleIds.map((id) => lookup.rolePosition(id).catch(() => undefined)));
+  if (positions.some((p) => p === undefined)) return unknownFacts(userId, roleIds, isBot);
+  return { userId, roleIds, highestRolePosition: Math.max(0, ...(positions as number[])), isBot, inGuild: true };
+}
+
+/**
+ * A chat-input interaction as a command.invoked event. Every user option gets fresh member facts; anything the
+ * lookup cannot confirm marks those facts incomplete (fail closed).
+ */
+export async function toCommandInvoked(interaction: CommandInteractionLike, lookup: MemberLookup): Promise<CommandInvoked> {
   let subcommand: string | undefined;
   let data = interaction.options.data;
   const sub = data.find((o) => o.type === ApplicationCommandOptionType.Subcommand);
@@ -120,7 +161,7 @@ export function toCommandInvoked(interaction: CommandInteractionLike): CommandIn
   for (const option of data) {
     if (option.value === undefined) continue;
     options[option.name] = option.value;
-    if (option.type === ApplicationCommandOptionType.User) members[option.name] = memberFacts(option, interaction.guild);
+    if (option.type === ApplicationCommandOptionType.User) members[option.name] = await memberFacts(option, interaction.guildId, lookup);
   }
   return {
     kind: 'command.invoked',
@@ -133,8 +174,8 @@ export function toCommandInvoked(interaction: CommandInteractionLike): CommandIn
     actor: actorOf(interaction),
     guildOwnerId: interaction.guild.ownerId,
     botUserId: interaction.client.user.id,
-    // No cached bot member: 0, so every hierarchy check refuses rather than allows.
-    botHighestRolePosition: interaction.guild.members.me?.roles.highest.position ?? 0,
+    // Unknown: 0, so every hierarchy check refuses rather than allows.
+    botHighestRolePosition: (await lookup.botHighestRolePosition().catch(() => undefined)) ?? 0,
     members,
     createdAt: interaction.createdAt,
   };
@@ -162,6 +203,8 @@ export const NOT_APPLIED_REPLY = 'This was not fully applied. Check the mod-log 
 export const DRY_RUN_NOTE = '[DRY RUN] Nothing was applied to members or channels.';
 export const REPORT_COOLDOWN_REPLY = 'You filed a report a moment ago. Please wait a few minutes before filing another.';
 export const REPORT_NOT_FILED_REPLY = 'Your report could not be filed.';
+export const NOT_LOCKED_REPLY = 'Nothing changed: the bot has no lock on that channel to undo.';
+export const ERROR_REPLY = 'Something went wrong. Nothing was changed.';
 
 /** What to say when the store declined an effect. Undefined when the handler's own reply still holds. */
 function refusalReply(outcome: EffectOutcome): string | undefined {
@@ -174,6 +217,8 @@ function refusalReply(outcome: EffectOutcome): string | undefined {
       return REPORT_COOLDOWN_REPLY;
     case 'muted':
       return REPORT_NOT_FILED_REPLY;
+    case 'not-locked':
+      return NOT_LOCKED_REPLY;
     case 'conflict':
       if ('current' in detail) return `Nothing changed: the kill switch was changed meanwhile and is now ${detail.current}.`;
       return detail.status === null ? 'That report no longer exists.' : `Nothing changed: that report is already ${detail.status}.`;
@@ -182,10 +227,18 @@ function refusalReply(outcome: EffectOutcome): string | undefined {
   }
 }
 
+/** The case number of a record that was saved but whose mod-log post failed. */
+function unpostedCase(outcome: EffectOutcome): number | undefined {
+  if (outcome.status !== 'applied' || outcome.error === undefined) return undefined;
+  if (outcome.effect.kind !== 'recordCase' && outcome.effect.kind !== 'escalateReport') return undefined;
+  const detail = outcome.detail;
+  return detail && 'caseNumber' in detail && typeof detail.caseNumber === 'number' ? detail.caseNumber : undefined;
+}
+
 /**
  * The reply the member sees once the effects ran. The handler's text is used only when what it describes happened:
- * full-stop, a failure, a store refusal or a skipped dependent effect replaces it. A DM (notifyUser) never changes
- * the reply.
+ * full-stop, a failure, a store refusal or a skipped dependent effect replaces it, and a case saved without its
+ * mod-log post is reported privately with its number. A DM (notifyUser) never changes the reply.
  */
 export function replyFor(reply: HandlerReply | undefined, result: ExecutionResult): { content: string; ephemeral: boolean; overridden: boolean } {
   const base = reply ?? { content: 'Done.', ephemeral: true };
@@ -200,14 +253,17 @@ export function replyFor(reply: HandlerReply | undefined, result: ExecutionResul
   // A dependent skipped behind a refusal (already answered) or a replay (the first run answered) is not a failure.
   const explained = refused !== undefined || outcomes.some((o) => o.status === 'duplicate');
   const notApplied = outcomes.some(
-    (o) =>
-      o.status === 'failed' ||
-      (o.status === 'skipped' && o.why !== 'dry-run' && !(explained && o.why === 'dependency-skipped')),
+    (o) => o.status === 'failed' || (o.status === 'skipped' && o.why !== 'dry-run' && !(explained && o.why === 'dependency-skipped')),
   );
   if (notApplied) return replace(NOT_APPLIED_REPLY);
   const dryRun = result.outcomes.some((o) => o.why === 'dry-run' || o.effect.idempotencyKey.startsWith(DRY_RUN_KEY_PREFIX));
-  if (dryRun) return { ...base, content: `${base.content}\n${DRY_RUN_NOTE}`, overridden: false };
-  return { ...base, overridden: false };
+  const content = dryRun ? `${base.content}\n${DRY_RUN_NOTE}` : base.content;
+  const unposted = outcomes.map(unpostedCase).filter((n) => n !== undefined);
+  if (unposted.length > 0) {
+    const cases = unposted.map((n) => `#${n}`).join(', ');
+    return replace(`${content}\nSaved as case ${cases}, but the mod-log post failed: staff will not see it in the mod-log.`);
+  }
+  return { ...base, content, overridden: false };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -224,81 +280,81 @@ export interface InteractionRouterOptions<Config> {
   readonly components?: readonly ComponentSpec[];
   /** By component id (the part of the custom_id before the colon). */
   readonly componentHandlers?: Readonly<Record<string, ComponentHandler<Config>>>;
-  /** Gets a short label and the error; never message content or member text. */
-  readonly onError?: (label: string, error: unknown) => void;
+  /** Receives sanitized errors only (see safeError). Defaults to the console. */
+  readonly onError?: ErrorLogger;
+  /** For tests. Defaults to discordMemberLookup. */
+  readonly memberLookup?: (interaction: ChatInputCommandInteraction<'cached'>) => MemberLookup;
 }
 
-type Responder = {
-  readonly replied: boolean;
-  readonly deferred: boolean;
-  reply(options: { content: string; flags?: MessageFlags.Ephemeral; allowedMentions: { parse: [] } }): Promise<unknown>;
-  deferReply(options: { flags?: MessageFlags.Ephemeral }): Promise<unknown>;
+const NO_MENTIONS = { parse: [] as [] };
+const PRIVATE = { flags: MessageFlags.Ephemeral as const, allowedMentions: NO_MENTIONS };
+
+type Deferrable = {
+  deferReply(options: { flags: MessageFlags.Ephemeral }): Promise<unknown>;
   editReply(options: { content: string; allowedMentions: { parse: [] } }): Promise<unknown>;
   deleteReply(): Promise<unknown>;
-  followUp(options: { content: string; flags: MessageFlags.Ephemeral; allowedMentions: { parse: [] } }): Promise<unknown>;
+  followUp(options: { content: string; flags?: MessageFlags.Ephemeral; allowedMentions: { parse: [] } }): Promise<unknown>;
 };
-
-const NO_MENTIONS = { parse: [] as [] };
-const ephemeralFlag = (ephemeral: boolean) => (ephemeral ? { flags: MessageFlags.Ephemeral as const } : {});
 
 /**
  * Routes slash commands, buttons and modal submits to the app's handlers, runs their effects through the executor
- * (origin 'manual') and answers. Pass it to client.on(Events.InteractionCreate, ...).
+ * (origin 'manual') and answers. Pass it to client.on(Events.InteractionCreate, ...). It never throws: every failure,
+ * including a failed reply, goes to onError sanitized.
+ *
+ * Every routed interaction is acknowledged privately before any reads, inside Discord's three seconds. The answer
+ * replaces that private acknowledgement; a public success reply is posted as a follow-up only after the effects
+ * succeeded, so failures and full-stop are never shown in public.
  */
 export function createInteractionRouter<Config>(opts: InteractionRouterOptions<Config>): (interaction: Interaction) => Promise<void> {
-  const onError = opts.onError ?? ((label, error) => console.error(`${label} failed:`, errorSummary(error)));
+  const onError = opts.onError ?? consoleErrorLogger;
+  const lookupFor = opts.memberLookup ?? discordMemberLookup;
   const componentSpecs = new Map((opts.components ?? []).map((c) => [c.id, c]));
 
-  const respond = async (interaction: Responder, label: string, run: () => Promise<HandlerResult>) => {
+  const respond = async (interaction: Deferrable, label: string, work: () => Promise<HandlerResult>) => {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     let result: HandlerResult;
     try {
-      result = await run();
+      result = await work();
     } catch (error) {
-      onError(label, error);
-      await interaction.reply({ content: 'Something went wrong. Nothing was changed.', ...ephemeralFlag(true), allowedMentions: NO_MENTIONS });
+      onError(safeError(`${label} handler`, error));
+      await interaction.editReply({ content: ERROR_REPLY, allowedMentions: NO_MENTIONS });
       return;
     }
     const reply = result.reply ?? { content: 'Done.', ephemeral: true };
-    if (result.effects.length === 0) {
-      await interaction.reply({ content: reply.content, ...ephemeralFlag(reply.ephemeral), allowedMentions: NO_MENTIONS });
-      return;
+    let outcome: ReturnType<typeof replyFor> = { ...reply, overridden: false };
+    if (result.effects.length > 0) {
+      try {
+        const executed = await opts.executor.execute(result.effects, 'manual');
+        for (const o of executed.outcomes) if (o.error !== undefined) onError(safeError(`${label} effect ${o.effect.kind}`, o.error));
+        outcome = replyFor(reply, executed);
+      } catch (error) {
+        onError(safeError(`${label} effects`, error));
+        outcome = { content: NOT_APPLIED_REPLY, ephemeral: true, overridden: true };
+      }
     }
-    // Effects can take longer than Discord's three seconds, so defer.
-    const ephemeral = reply.ephemeral;
-    await interaction.deferReply(ephemeralFlag(ephemeral));
-    let outcome: ReturnType<typeof replyFor>;
-    try {
-      const executed = await opts.executor.execute(result.effects, 'manual');
-      for (const o of executed.outcomes) if (o.error !== undefined) onError(`${label} effect ${o.effect.kind}`, o.error);
-      outcome = replyFor(reply, executed);
-    } catch (error) {
-      onError(`${label} effects`, error);
-      outcome = { content: NOT_APPLIED_REPLY, ephemeral: true, overridden: true };
-    }
-    if (outcome.overridden && !ephemeral) {
-      // Do not announce a failure in public: drop the public placeholder and tell the moderator privately.
+    if (!outcome.overridden && !outcome.ephemeral) {
       await interaction.deleteReply();
-      await interaction.followUp({ content: outcome.content, flags: MessageFlags.Ephemeral, allowedMentions: NO_MENTIONS });
+      await interaction.followUp({ content: outcome.content, allowedMentions: NO_MENTIONS });
       return;
     }
     await interaction.editReply({ content: outcome.content, allowedMentions: NO_MENTIONS });
   };
 
-  return async (interaction) => {
+  const route = async (interaction: Interaction): Promise<void> => {
     if (!interaction.isChatInputCommand() && !interaction.isButton() && !interaction.isModalSubmit()) return;
     if (!interaction.inCachedGuild() || interaction.guildId !== opts.guildId) {
-      await interaction.reply({ content: 'This works only in the community server.', flags: MessageFlags.Ephemeral, allowedMentions: NO_MENTIONS });
+      await interaction.reply({ content: 'This works only in the community server.', ...PRIVATE });
       return;
     }
 
     if (interaction.isChatInputCommand()) {
       const handler = opts.commandHandlers[interaction.commandName];
       if (!handler) {
-        await interaction.reply({ content: 'Unknown command.', flags: MessageFlags.Ephemeral, allowedMentions: NO_MENTIONS });
+        await interaction.reply({ content: 'Unknown command.', ...PRIVATE });
         return;
       }
       await respond(interaction, `/${interaction.commandName}`, async () =>
-        handler(toCommandInvoked(interaction), opts.context),
+        handler(await toCommandInvoked(interaction, lookupFor(interaction)), opts.context),
       );
       return;
     }
@@ -306,25 +362,25 @@ export function createInteractionRouter<Config>(opts: InteractionRouterOptions<C
     const parsed = parseComponentCustomId(interaction.customId);
     const spec = parsed ? componentSpecs.get(parsed.id) : undefined;
     if (!parsed || !spec) {
-      await interaction.reply({ content: 'This button is no longer available.', flags: MessageFlags.Ephemeral, allowedMentions: NO_MENTIONS });
+      await interaction.reply({ content: 'This button is no longer available.', ...PRIVATE });
       return;
     }
 
     if (interaction.isButton() && spec.kind === 'button' && spec.opensModal !== undefined) {
       const modal = componentSpecs.get(spec.opensModal);
       if (modal?.kind !== 'modal') {
-        onError(`button ${spec.id}`, new Error(`opens unknown modal "${spec.opensModal}"`));
-        await interaction.reply({ content: 'This button is no longer available.', flags: MessageFlags.Ephemeral, allowedMentions: NO_MENTIONS });
+        onError({ operation: `button ${spec.id} opens unknown modal`, name: 'ConfigError' });
+        await interaction.reply({ content: 'This button is no longer available.', ...PRIVATE });
         return;
       }
-      // The modal carries the button's argument, so its submit knows which report (or case) it is about.
+      // A modal must be the first response, so this route has no defer. The modal carries the button's argument.
       await interaction.showModal(modalJson(modal, parsed.arg));
       return;
     }
 
     const handler = opts.componentHandlers?.[parsed.id];
     if (!handler) {
-      await interaction.reply({ content: 'This button is no longer available.', flags: MessageFlags.Ephemeral, allowedMentions: NO_MENTIONS });
+      await interaction.reply({ content: 'This button is no longer available.', ...PRIVATE });
       return;
     }
     const fields: Record<string, string> = {};
@@ -334,8 +390,16 @@ export function createInteractionRouter<Config>(opts: InteractionRouterOptions<C
         if (value && 'value' in value && typeof value.value === 'string') fields[field.id] = value.value;
       }
     }
-    await respond(interaction, `component ${parsed.id}`, async () =>
-      handler(toComponentInvoked(interaction, fields), opts.context),
-    );
+    await respond(interaction, `component ${parsed.id}`, async () => handler(toComponentInvoked(interaction, fields), opts.context));
+  };
+
+  return async (interaction) => {
+    try {
+      await route(interaction);
+    } catch (error) {
+      // A failed reply, defer or edit (expired token, network): logged without its request body or webhook URL.
+      const label = interaction.isChatInputCommand() ? `/${interaction.commandName}` : 'interaction';
+      onError(safeError(`${label} response`, error));
+    }
   };
 }

@@ -103,6 +103,15 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
     async getCase(guildId, caseNumber) {
       return copy(cases.find((c) => c.guildId === guildId && c.caseNumber === caseNumber));
     },
+    async setCaseDm(guildId, caseNumber, dm) {
+      const index = cases.findIndex((c) => c.guildId === guildId && c.caseNumber === caseNumber);
+      const found = cases[index];
+      if (!found) throw new Error(`no case #${caseNumber}`);
+      cases[index] = { ...found, metadata: { ...found.metadata, dm } };
+    },
+    async latestChannelCase(guildId, channelId, types) {
+      return copy(cases.findLast((c) => c.guildId === guildId && c.channelId === channelId && types.includes(c.type)));
+    },
     async listCases(guildId, targetUserId, limit) {
       return copy(cases.filter((c) => c.guildId === guildId && c.targetUserId === targetUserId).reverse().slice(0, limit));
     },

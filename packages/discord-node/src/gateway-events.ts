@@ -1,6 +1,7 @@
 import type { ToolkitConfig } from '@dctk/config';
 import type { MemberJoined, MessageCreated } from '@dctk/core';
 import { Events, type Client, type GuildMember, type Message } from 'discord.js';
+import { consoleErrorLogger, safeError, type ErrorLogger } from './log.js';
 
 /** The parts of a discord.js Message the adapter reads. Content is read only when the config opts in. */
 export interface MessageLike {
@@ -65,8 +66,8 @@ export function toMemberJoined(member: JoinedMemberLike, receivedAt: Date = new 
 export interface GatewayEventHandlers {
   onMessageCreated?(event: MessageCreated): void | Promise<void>;
   onMemberJoined?(event: MemberJoined): void | Promise<void>;
-  /** Called when a handler throws. Gets only the event kind and the error, never message content. */
-  onError?(kind: string, error: unknown): void;
+  /** Called when a handler throws, with sanitized facts only (see safeError). Defaults to the console. */
+  onError?: ErrorLogger;
 }
 
 /**
@@ -74,11 +75,11 @@ export interface GatewayEventHandlers {
  * removes the listeners.
  */
 export function attachGatewayEvents(client: Client, config: ToolkitConfig, handlers: GatewayEventHandlers): () => void {
-  const onError = handlers.onError ?? ((kind, error) => console.error(`${kind} handler failed:`, errorSummary(error)));
+  const onError = handlers.onError ?? consoleErrorLogger;
   const run = (kind: string, fn: () => void | Promise<void>) => {
     void Promise.resolve()
       .then(fn)
-      .catch((error: unknown) => onError(kind, error));
+      .catch((error: unknown) => onError(safeError(`${kind} handler`, error)));
   };
 
   const onMessage = (message: Message) => {
@@ -98,9 +99,4 @@ export function attachGatewayEvents(client: Client, config: ToolkitConfig, handl
     client.off(Events.MessageCreate, onMessage);
     client.off(Events.GuildMemberAdd, onJoin);
   };
-}
-
-/** An error's name and message only: Discord API errors can carry request bodies, which may hold member text. */
-export function errorSummary(error: unknown): string {
-  return error instanceof Error ? `${error.name}: ${error.message}` : 'unknown error';
 }

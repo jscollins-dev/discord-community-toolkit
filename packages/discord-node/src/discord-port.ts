@@ -1,12 +1,10 @@
-import type { DiscordPort } from '@dctk/core';
+import { CHANNEL_LOCK_PERMISSIONS, type ChannelLockState, type DiscordPort } from '@dctk/core';
 import type { Client } from 'discord.js';
 import { buttonRows } from './components.js';
 
 /** Nothing the bot posts pings anyone: no users, roles, @everyone or reply author. */
 const NO_MENTIONS = { parse: [], repliedUser: false } as const;
 
-/** What @everyone loses in a locked channel. Unlocking removes these overwrites again (back to inherit). */
-const LOCKED_PERMISSIONS = ['SendMessages', 'SendMessagesInThreads', 'CreatePublicThreads', 'CreatePrivateThreads'] as const;
 
 /** DiscordPort backed by discord.js. Every member and channel action carries the reason into Discord's audit log. */
 export function createDiscordJsPort(client: Client): DiscordPort {
@@ -46,12 +44,19 @@ export function createDiscordJsPort(client: Client): DiscordPort {
       const guild = await client.guilds.fetch(guildId);
       await guild.channels.edit(channelId, { rateLimitPerUser: seconds, reason });
     },
-    async setChannelLock({ guildId, channelId, locked, reason }) {
-      const guild = await client.guilds.fetch(guildId);
-      const channel = await guild.channels.fetch(channelId);
-      if (!channel || !('permissionOverwrites' in channel)) throw new Error(`channel ${channelId} has no permission overwrites`);
-      const overwrite = Object.fromEntries(LOCKED_PERMISSIONS.map((p) => [p, locked ? false : null]));
-      await channel.permissionOverwrites.edit(guild.roles.everyone, overwrite, { reason });
+    async setChannelLock(input) {
+      const guild = await client.guilds.fetch(input.guildId);
+      const channel = await guild.channels.fetch(input.channelId);
+      if (!channel || !('permissionOverwrites' in channel)) throw new Error(`channel ${input.channelId} has no permission overwrites`);
+      const current = channel.permissionOverwrites.cache.get(guild.roles.everyone.id);
+      const before = Object.fromEntries(
+        CHANNEL_LOCK_PERMISSIONS.map((p) => [p, current?.allow.has(p) ? 'allow' : current?.deny.has(p) ? 'deny' : 'inherit']),
+      ) as ChannelLockState;
+      const next = input.locked
+        ? Object.fromEntries(CHANNEL_LOCK_PERMISSIONS.map((p) => [p, false]))
+        : Object.fromEntries(CHANNEL_LOCK_PERMISSIONS.map((p) => [p, input.restore[p] === 'allow' ? true : input.restore[p] === 'deny' ? false : null]));
+      await channel.permissionOverwrites.edit(guild.roles.everyone, next, { reason: input.reason });
+      return before;
     },
     async sendDirectMessage({ guildId, userId, content }) {
       // A DM arrives outside the server, so say which server it is about. No name, no header: the text still stands.

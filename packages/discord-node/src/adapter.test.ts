@@ -36,7 +36,10 @@ describe('executor', () => {
     untimeoutMember: async () => void calls.push('untimeout'),
     unbanMember: async () => void calls.push('unban'),
     setSlowmode: async () => void calls.push('slowmode'),
-    setChannelLock: async () => void calls.push('lock'),
+    setChannelLock: async () => {
+      calls.push('lock');
+      return { SendMessages: 'inherit', SendMessagesInThreads: 'inherit', CreatePublicThreads: 'inherit', CreatePrivateThreads: 'inherit' };
+    },
     sendDirectMessage: async () => void calls.push('dm'),
     sendMessage: async ({ content }) => {
       calls.push(`send:${content}`);

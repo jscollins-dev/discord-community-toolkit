@@ -1,8 +1,12 @@
 import {
+  CHANNEL_LOCK_PERMISSIONS,
   DRY_RUN_MARKER,
   effectClass,
   planEffects,
   type BotMessage,
+  type CaseMetadata,
+  type CaseRecord,
+  type ChannelLockState,
   type DiscordPort,
   type DmStatus,
   type Effect,
@@ -79,19 +83,23 @@ export function createExecutor(deps: ExecutorDeps): Executor {
     async execute(effects, origin) {
       const mode = await deps.mode();
       const plan = planEffects(effects, { mode, origin });
-      const ctx: ApplyContext = { ...deps, dryRun: mode.dryRun, withReportLock };
+      const ctx: ApplyContext = { ...deps, origin, dryRun: mode.dryRun, withReportLock, lockStates: new Map() };
       const outcomes: EffectOutcome[] = plan.skipped.map(({ effect, why }) => ({ effect, status: 'skipped', why }));
       const statusOf = new Map<string, EffectStatus>();
       /** Keys whose action happened, in this batch or an earlier run of it. */
       const satisfied = new Set<string>();
       const pending = new Map(plan.run.map((e) => [e.idempotencyKey, e]));
+      /** Cases recorded before their DM ran, by the DM's key. */
+      const casesAwaitingDm = new Map<string, { guildId: Snowflake; caseNumber: number }>();
 
       const runOne = async (effect: Effect): Promise<void> => {
         if (!pending.delete(effect.idempotencyKey)) return;
-        // A case records whether its DM went out, so the DM goes first even if the handler listed it later.
+        // A case records whether its DM went out, so the DM goes first even if the handler listed it later; unless
+        // the DM depends on the case (a warn tells the member its number): then the case is written with dm
+        // 'skipped' and updated once the DM has run.
         if (effect.kind === 'recordCase' && effect.dmKey !== undefined) {
           const dm = pending.get(effect.dmKey);
-          if (dm?.kind === 'notifyUser') await runOne(dm);
+          if (dm?.kind === 'notifyUser' && dm.dependsOn !== effect.idempotencyKey) await runOne(dm);
         }
         let outcome: EffectOutcome;
         if (effect.dependsOn !== undefined && !satisfied.has(effect.dependsOn)) {
@@ -105,6 +113,19 @@ export function createExecutor(deps: ExecutorDeps): Executor {
         }
         statusOf.set(effect.idempotencyKey, outcome.status);
         if (outcome.status === 'applied' || outcome.alreadyApplied) satisfied.add(effect.idempotencyKey);
+        const caseNumber = outcome.detail && 'caseNumber' in outcome.detail ? outcome.detail.caseNumber : undefined;
+        if (effect.kind === 'recordCase' && effect.dmKey !== undefined && outcome.status === 'applied' && typeof caseNumber === 'number') {
+          casesAwaitingDm.set(effect.dmKey, { guildId: effect.case.guildId, caseNumber });
+        }
+        const awaiting = effect.kind === 'notifyUser' ? casesAwaitingDm.get(effect.idempotencyKey) : undefined;
+        if (awaiting && (outcome.status === 'applied' || outcome.status === 'failed')) {
+          // The case was recorded first (dm 'skipped'); now that the DM ran, record how it went.
+          try {
+            await deps.store.setCaseDm(awaiting.guildId, awaiting.caseNumber, outcome.status === 'applied' ? 'sent' : 'failed');
+          } catch (error) {
+            outcome = { ...outcome, error: outcome.error ?? error };
+          }
+        }
         outcomes.push(outcome);
       };
       for (const effect of plan.run) await runOne(effect);
@@ -116,7 +137,10 @@ export function createExecutor(deps: ExecutorDeps): Executor {
 }
 
 interface ApplyContext extends ExecutorDeps {
+  readonly origin: Origin;
   readonly dryRun: boolean;
+  /** What each channel lock in this batch replaced, by the lock's key, for its case. */
+  readonly lockStates: Map<string, ChannelLockState>;
   withReportLock<T>(guildId: Snowflake, reportId: string, fn: () => Promise<T>): Promise<T>;
 }
 
@@ -124,6 +148,25 @@ function dmStatus(statusOf: ReadonlyMap<string, EffectStatus>, dmKey: string | u
   if (dmKey === undefined) return undefined;
   const status = statusOf.get(dmKey);
   return status === 'applied' ? 'sent' : status === 'failed' ? 'failed' : 'skipped';
+}
+
+const LOCK_KEY = 'lockReplaced.';
+
+/** A lock case keeps what the lock replaced, flat, so an unlock can put it back. */
+function lockMetadata(state: ChannelLockState): CaseMetadata {
+  return Object.fromEntries(CHANNEL_LOCK_PERMISSIONS.map((p) => [LOCK_KEY + p, state[p]]));
+}
+
+function lockStateOf(lockCase: CaseRecord): ChannelLockState | undefined {
+  const entries = CHANNEL_LOCK_PERMISSIONS.map((p) => [p, lockCase.metadata[LOCK_KEY + p]] as const);
+  if (!entries.every(([, v]) => v === 'allow' || v === 'deny' || v === 'inherit')) return undefined;
+  return Object.fromEntries(entries) as ChannelLockState;
+}
+
+/** What the channel's open toolkit lock replaced: its newest lock/unlock case is a lock with recorded state. */
+async function openLock(store: Store, guildId: Snowflake, channelId: Snowflake): Promise<ChannelLockState | undefined> {
+  const latest = await store.latestChannelCase(guildId, channelId, ['lock', 'unlock']);
+  return latest?.type === 'lock' ? lockStateOf(latest) : undefined;
 }
 
 /** Posts the mod-log line a record carries. The record is already stored, so a failed post is reported, not undone. */
@@ -147,13 +190,30 @@ async function apply(effect: Effect, ctx: ApplyContext, statusOf: ReadonlyMap<st
   const key = effect.idempotencyKey;
 
   if (effectClass(effect) === 'external' || effectClass(effect) === 'staff-post') {
+    // The batch was planned with the mode at its start. A kill switch set since then (by another moderator while
+    // this batch waited on a DM, say) stops every action that has not started yet.
+    const live = await ctx.mode();
+    if (live.killSwitch === 'full-stop') return { effect, status: 'skipped', why: 'full-stop' };
+    if (live.killSwitch === 'pause-automation' && ctx.origin === 'automated') return { effect, status: 'skipped', why: 'automation-paused' };
+    let restore: ChannelLockState | undefined;
+    if (effect.kind === 'setChannelLock') {
+      const lock = await openLock(store, effect.guildId, effect.channelId);
+      if (!effect.locked) {
+        // Only undo a lock the toolkit made, back to what it replaced.
+        if (!lock) return { effect, status: 'refused', detail: { result: 'not-locked' } };
+        restore = lock;
+      } else if (lock) {
+        // Locking again keeps the state from before the first lock, so one unlock restores it.
+        ctx.lockStates.set(key, lock);
+      }
+    }
     const claim = await store.claimEffect(key, effect.kind);
     if (!claim.claimed) return { effect, status: 'duplicate', alreadyApplied: claim.outcome === 'applied' };
     // The Discord result decides the outcome; a later bookkeeping failure is reported but does not change it.
     let failed = false;
     let error: unknown;
     try {
-      error = await applyClaimed(effect, ctx);
+      error = await applyClaimed(effect, ctx, restore);
     } catch (actionError) {
       failed = true;
       error = actionError;
@@ -170,7 +230,12 @@ async function apply(effect: Effect, ctx: ApplyContext, statusOf: ReadonlyMap<st
   switch (effect.kind) {
     case 'recordCase': {
       const dm = dmStatus(statusOf, effect.dmKey);
-      const metadata = dm === undefined ? effect.case.metadata : { ...effect.case.metadata, dm };
+      const lockState = effect.dependsOn === undefined ? undefined : ctx.lockStates.get(effect.dependsOn);
+      const metadata: CaseMetadata = {
+        ...effect.case.metadata,
+        ...(dm === undefined ? {} : { dm }),
+        ...(lockState ? lockMetadata(lockState) : {}),
+      };
       const created = await store.createCase(key, { ...effect.case, metadata, reason: effect.reason });
       // Records claim their key in the same transaction as the write, so a claimed key means it was written.
       if (!created) return { effect, status: 'duplicate', alreadyApplied: true };
@@ -252,7 +317,7 @@ async function apply(effect: Effect, ctx: ApplyContext, statusOf: ReadonlyMap<st
  * Applies an external effect or staff post whose key this call claimed. Throws if the action failed; returns an
  * error that came after the action succeeded (bookkeeping), or undefined.
  */
-async function applyClaimed(effect: Effect, ctx: ApplyContext): Promise<unknown> {
+async function applyClaimed(effect: Effect, ctx: ApplyContext, restore: ChannelLockState | undefined): Promise<unknown> {
   const { discord } = ctx;
   switch (effect.kind) {
     case 'deleteMessage':
@@ -269,8 +334,16 @@ async function applyClaimed(effect: Effect, ctx: ApplyContext): Promise<unknown>
       return void (await discord.unbanMember(effect));
     case 'setSlowmode':
       return void (await discord.setSlowmode(effect));
-    case 'setChannelLock':
-      return void (await discord.setChannelLock(effect));
+    case 'setChannelLock': {
+      const base = { guildId: effect.guildId, channelId: effect.channelId, reason: effect.reason };
+      if (!effect.locked) {
+        if (!restore) throw new Error('unlock without a recorded lock');
+        return void (await discord.setChannelLock({ ...base, locked: false, restore }));
+      }
+      const before = await discord.setChannelLock({ ...base, locked: true });
+      if (!ctx.lockStates.has(effect.idempotencyKey)) ctx.lockStates.set(effect.idempotencyKey, before);
+      return undefined;
+    }
     case 'notifyUser':
       return void (await discord.sendDirectMessage({ guildId: effect.guildId, userId: effect.userId, content: effect.text }));
     case 'sendModLog':

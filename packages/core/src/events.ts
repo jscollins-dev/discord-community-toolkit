@@ -46,6 +46,12 @@ export interface MemberFacts {
   readonly highestRolePosition: number;
   readonly isBot: boolean;
   readonly inGuild: boolean;
+  /**
+   * True when the adapter could not confirm membership, every role, or a role's position. Handlers must refuse any
+   * action against this member. The adapter also sets highestRolePosition to Number.MAX_SAFE_INTEGER then, so a
+   * plain hierarchy check refuses too.
+   */
+  readonly incomplete?: boolean;
 }
 
 /** An option value as the adapter normalizes it: user and channel options arrive as their IDs. */

@@ -1,4 +1,4 @@
-import type { CaseFields, DiscordPort, Effect, ExecutionMode } from '@dctk/core';
+import type { CaseFields, DiscordPort, Effect, ExecutionMode, Store } from '@dctk/core';
 import { createMemoryStore, type MemoryStore } from '@dctk/core/testing';
 import type { Client } from 'discord.js';
 import { describe, expect, it } from 'vitest';
@@ -32,7 +32,12 @@ function fakeDiscord(failing: readonly string[] = []) {
     banMember: method('banMember'),
     unbanMember: method('unbanMember'),
     setSlowmode: method('setSlowmode'),
-    setChannelLock: method('setChannelLock'),
+    async setChannelLock(input) {
+      if (failing.includes('setChannelLock')) throw new Error('setChannelLock refused');
+      calls.push({ method: 'setChannelLock', input: { ...input } });
+      // The channel started read-only for @everyone (SendMessages denied), threads inherited.
+      return { SendMessages: 'deny', SendMessagesInThreads: 'inherit', CreatePublicThreads: 'inherit', CreatePrivateThreads: 'allow' };
+    },
     sendDirectMessage: method('sendDirectMessage'),
     editMessage: method('editMessage'),
     async sendMessage(input) {
@@ -264,6 +269,58 @@ describe('executor: reports', () => {
   });
 });
 
+describe('executor: channel locks', () => {
+  const lock = (key: string, locked: boolean): Effect => ({ kind: 'setChannelLock', idempotencyKey: key, reason: 'raid', guildId: G, channelId: CHANNEL, locked });
+  const lockCase = (key: string, type: 'lock' | 'unlock'): Effect => ({
+    kind: 'recordCase',
+    idempotencyKey: `${key}:case`,
+    reason: 'raid',
+    dependsOn: key,
+    case: caseFields(type, { targetUserId: null, channelId: CHANNEL }),
+    modLog: { channelId: MOD_LOG, summary: type },
+  });
+
+  it('records what a lock replaced on its case, and an unlock restores exactly that', async () => {
+    const { executor, store, calls } = setup();
+    await executor.execute([lock('l1', true), lockCase('l1', 'lock')], 'manual');
+    expect(store.cases()[0]?.metadata).toEqual({
+      'lockReplaced.SendMessages': 'deny',
+      'lockReplaced.SendMessagesInThreads': 'inherit',
+      'lockReplaced.CreatePublicThreads': 'inherit',
+      'lockReplaced.CreatePrivateThreads': 'allow',
+    });
+    const unlock = await executor.execute([lock('u1', false), lockCase('u1', 'unlock')], 'manual');
+    expect(unlock.outcomes.map((o) => o.status)).toEqual(['applied', 'applied']);
+    expect(calls.filter((c) => c.method === 'setChannelLock').at(-1)?.input).toMatchObject({
+      locked: false,
+      restore: { SendMessages: 'deny', SendMessagesInThreads: 'inherit', CreatePublicThreads: 'inherit', CreatePrivateThreads: 'allow' },
+    });
+  });
+
+  it('refuses an unlock with no toolkit lock to undo, and after one was already undone', async () => {
+    const { executor, methods } = setup();
+    const none = await executor.execute([lock('u0', false), lockCase('u0', 'unlock')], 'manual');
+    expect(none.outcomes.map((o) => [o.status, o.why])).toEqual([
+      ['refused', undefined],
+      ['skipped', 'dependency-skipped'],
+    ]);
+    expect(none.outcomes[0]?.detail).toEqual({ result: 'not-locked' });
+    expect(methods()).toEqual([]);
+
+    await executor.execute([lock('l1', true), lockCase('l1', 'lock')], 'manual');
+    await executor.execute([lock('u1', false), lockCase('u1', 'unlock')], 'manual');
+    const again = await executor.execute([lock('u2', false), lockCase('u2', 'unlock')], 'manual');
+    expect(again.outcomes[0]?.detail).toEqual({ result: 'not-locked' });
+  });
+
+  it('keeps the original state when a locked channel is locked again', async () => {
+    const { executor, store } = setup();
+    await executor.execute([lock('l1', true), lockCase('l1', 'lock')], 'manual');
+    await executor.execute([lock('l2', true), lockCase('l2', 'lock')], 'manual');
+    expect(store.cases()[1]?.metadata['lockReplaced.SendMessages']).toBe('deny');
+  });
+});
+
 describe('executor: queue cards from committed state', () => {
   const submitAndPost = (id: string): Effect[] => [
     { kind: 'submitReport', idempotencyKey: `${id}:submit`, reason: 'spam', report: { reportId: id, guildId: G, reporterId: '301', reportedUserId: TARGET, messageLink: null }, policy: { cooldownSeconds: 0, duplicateWindowSeconds: 0 } },
@@ -324,7 +381,90 @@ describe('executor: queue cards from committed state', () => {
   });
 });
 
+describe('executor: kill switch set while a batch runs', () => {
+  it('skips actions not yet started once full-stop is in force, and records no case for them', async () => {
+    const store = createMemoryStore();
+    const { discord, calls } = fakeDiscord();
+    let killSwitch: ExecutionMode['killSwitch'] = 'normal';
+    // Another moderator enters full-stop while this batch is sending its DM.
+    const slowDm: DiscordPort = {
+      ...discord,
+      async sendDirectMessage(input) {
+        await discord.sendDirectMessage(input);
+        killSwitch = 'full-stop';
+      },
+    };
+    const executor = createExecutor({ discord: slowDm, store, mode: async () => ({ killSwitch, dryRun: false }) });
+    const result = await executor.execute([dm, ban, banCase], 'manual');
+    expect(result.outcomes.map((o) => [o.effect.kind, o.status, o.why])).toEqual([
+      ['notifyUser', 'applied', undefined],
+      ['banMember', 'skipped', 'full-stop'],
+      ['recordCase', 'skipped', 'dependency-skipped'],
+    ]);
+    expect(calls.map((c) => c.method)).toEqual(['sendDirectMessage']);
+    expect(store.cases()).toEqual([]);
+  });
+});
+
+describe('executor: warn (case first, then the DM)', () => {
+  const warnCase: Effect = {
+    kind: 'recordCase',
+    idempotencyKey: k('warn-case'),
+    reason: 'spam',
+    dmKey: k('warn-dm'),
+    case: caseFields('warn'),
+    modLog: { channelId: MOD_LOG, summary: 'Warn' },
+  };
+  const warnDm: Effect = { kind: 'notifyUser', idempotencyKey: k('warn-dm'), reason: 'spam', dependsOn: k('warn-case'), guildId: G, userId: TARGET, text: 'Warning (case #?)' };
+
+  it('records the case, sends the DM after it, then stores dm sent on the case', async () => {
+    const { executor, store, methods } = setup();
+    const result = await executor.execute([warnCase, warnDm], 'manual');
+    expect(methods()).toEqual(['sendMessage', 'sendDirectMessage']);
+    expect(result.outcomes.map((o) => o.status)).toEqual(['applied', 'applied']);
+    expect(store.cases()[0]?.metadata).toEqual({ dm: 'sent' });
+  });
+
+  it('stores dm failed when the DM fails, and the warn still stands', async () => {
+    const { executor, store } = setup({ failing: ['sendDirectMessage'] });
+    await executor.execute([warnCase, warnDm], 'manual');
+    expect(store.cases()[0]).toMatchObject({ caseNumber: 1, metadata: { dm: 'failed' } });
+  });
+
+  it('leaves dm skipped when the DM did not run', async () => {
+    const { executor, store } = setup();
+    await executor.execute([warnCase], 'manual');
+    expect(store.cases()[0]?.metadata).toEqual({ dm: 'skipped' });
+  });
+});
+
 describe('executor: dry-run, failures and replay', () => {
+  it('records the case on replay when the ban succeeded but the case insert failed', async () => {
+    const store = createMemoryStore();
+    let failInsert = true;
+    const flaky: Store = Object.assign(Object.create(null) as object, store, {
+      async createCase(key: string, input: Parameters<Store['createCase']>[1]) {
+        if (failInsert) {
+          failInsert = false;
+          throw new Error('connection reset');
+        }
+        return store.createCase(key, input);
+      },
+    }) as Store;
+    const { discord, calls } = fakeDiscord();
+    const executor = createExecutor({ discord, store: flaky, mode: mode() });
+    const first = await executor.execute([ban, banCase], 'manual');
+    expect(first.outcomes.map((o) => o.status)).toEqual(['applied', 'failed']);
+    expect(store.cases()).toEqual([]);
+    const replay = await executor.execute([ban, banCase], 'manual');
+    expect(replay.outcomes.map((o) => [o.effect.kind, o.status])).toEqual([
+      ['banMember', 'duplicate'],
+      ['recordCase', 'applied'],
+    ]);
+    expect(calls.filter((c) => c.method === 'banMember')).toHaveLength(1);
+    expect(store.cases()).toHaveLength(1);
+  });
+
   it('writes a case lost after its ban succeeded when the batch is replayed, without banning again', async () => {
     const store = createMemoryStore();
     const first = setup({ store, failing: ['sendMessage'] });
