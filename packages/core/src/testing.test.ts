@@ -50,6 +50,18 @@ describe('memory store: claims', () => {
   });
 });
 
+describe('memory store: claim snapshots', () => {
+  it('cannot be used to change stored claims or the clock\'s date', async () => {
+    const clock = new Date('2026-01-01T00:00:00Z');
+    const store = createMemoryStore({ now: () => clock });
+    await store.claimEffect('k', 'banMember');
+    clock.setFullYear(2030);
+    store.claims().get('k')?.claimedAt?.setFullYear(2040);
+    const unfinished = await store.listUnfinishedClaims(new Date('2026-06-01T00:00:00Z'));
+    expect(unfinished.map((c) => [c.key, c.claimedAt.toISOString()])).toEqual([['k', '2026-01-01T00:00:00.000Z']]);
+  });
+});
+
 describe('memory store: cases', () => {
   it('allocates gap-free numbers per guild under parallel creation', async () => {
     const store = createMemoryStore();

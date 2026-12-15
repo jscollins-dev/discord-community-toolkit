@@ -64,12 +64,12 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
     cases: () => copy(cases),
     notes: () => copy(notes),
     reports: () => copy(reports),
-    claims: () => new Map(claimed),
+    claims: () => new Map([...claimed].map(([key, claim]) => [key, copy(claim)])),
 
     async claimEffect(key, kind) {
       const previous = claimed.get(key);
       if (previous) return { claimed: false, outcome: previous.outcome };
-      claimed.set(key, { kind, outcome: 'claimed', claimedAt: now() });
+      claimed.set(key, { kind, outcome: 'claimed', claimedAt: copy(now()) });
       return { claimed: true };
     },
     async listUnfinishedClaims(olderThan) {

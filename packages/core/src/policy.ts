@@ -50,7 +50,8 @@ export const DRY_RUN_KEY_PREFIX = 'dry-run:';
  * 3. full-stop skips everything except a moderator's setKillSwitch to normal and the killswitch case that
  *    depends on it. pause-automation skips everything from automation, kill-switch changes included.
  * 4. Dry-run skips external effects and marks staff posts. A dependent gates on its dependency's execution key
- *    (the dry-run key when that was rewritten); a report queue post or edit over a simulated record is dropped. Notes, report intake and staff moves on reports stay
+ *    (the dry-run key when that was rewritten); a report queue post or edit downstream of a simulated record,
+ *    directly or through a chain, is dropped. Notes, report intake and staff moves on reports stay
  *    live. Cases, escalations and intake mutes become a marked mod-log line, so no case or mute exists. A
  *    kill-switch change and its case are not rewritten.
  * 5. Duplicates are found on execution keys: a key already accepted in the batch, or isDone.
@@ -81,8 +82,11 @@ interface Accepted {
   readonly effect: Effect;
   /** True when dry-run turned the input into something else. */
   readonly rewritten: boolean;
-  /** A case, escalation or mute that dry-run turned into a mod-log line instead of writing it. */
-  readonly simulatedRecord: boolean;
+  /**
+   * A case, escalation or mute that dry-run turned into a mod-log line instead of writing it, or an effect that
+   * depends on one, directly or through a chain of dependencies.
+   */
+  readonly overSimulatedRecord: boolean;
   /** A kill-switch change, or the killswitch case of one: passes dry-run unchanged. */
   readonly killSwitchChange: boolean;
   /** A moderator's resume to normal, or its case: the only effects that pass full-stop. */
@@ -126,7 +130,7 @@ function decide(effect: Effect, opts: PlanOptions, state: BatchState): Accepted 
   if (opts.mode.dryRun && !killSwitchChange) {
     // A queue post or edit over a simulated record (an escalation that became a "[DRY RUN]" line) would show a
     // state the report never reached: the record's own line describes it.
-    if (dependencyGates && dependency?.simulatedRecord && (effect.kind === 'postReportQueueItem' || effect.kind === 'updateReportQueueItem')) {
+    if (dependencyGates && dependency?.overSimulatedRecord && (effect.kind === 'postReportQueueItem' || effect.kind === 'updateReportQueueItem')) {
       return 'dry-run';
     }
     planned = dryRunVersion(effect);
@@ -141,7 +145,10 @@ function decide(effect: Effect, opts: PlanOptions, state: BatchState): Accepted 
   }
 
   if (state.executionKeys.has(planned.idempotencyKey) || opts.isDone?.(planned.idempotencyKey)) return 'duplicate';
-  return { effect: planned, rewritten, simulatedRecord: rewritten && effectClass(effect) === 'record', killSwitchChange, resume };
+  const simulatedRecord = rewritten && effectClass(effect) === 'record';
+  // Downstream of a simulated record, however far: a queue edit after "escalation -> log -> log" is still about it.
+  const overSimulatedRecord = simulatedRecord || (dependencyGates && dependency?.overSimulatedRecord === true);
+  return { effect: planned, rewritten, overSimulatedRecord, killSwitchChange, resume };
 }
 
 function withoutDependency(effect: Effect): Effect {

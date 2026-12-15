@@ -278,6 +278,21 @@ describe('planEffects: dry-run gating', () => {
     ]);
   });
 
+  it('drops a queue edit downstream of a simulated escalation, through linked mod-log posts', () => {
+    const first: Effect = { ...log, idempotencyKey: 'e1:log1', dependsOn: 'e1' };
+    const second: Effect = { ...log, idempotencyKey: 'e1:log2', dependsOn: 'e1:log1' };
+    const edit: Effect = { ...queueItem, kind: 'updateReportQueueItem', idempotencyKey: 'e1:queue', dependsOn: 'e1:log2' };
+    const plan = planEffects([escalate, first, second, edit], opts(mode('normal', true)));
+    expect(plan.run.map((e) => [e.idempotencyKey, e.dependsOn])).toEqual([
+      [`${DRY_RUN_KEY_PREFIX}e1`, undefined],
+      [`${DRY_RUN_KEY_PREFIX}e1:log1`, `${DRY_RUN_KEY_PREFIX}e1`],
+      [`${DRY_RUN_KEY_PREFIX}e1:log2`, `${DRY_RUN_KEY_PREFIX}e1:log1`],
+    ]);
+    expect(whys(plan)).toEqual([['e1:queue', 'dry-run']]);
+    // Live, the same chain runs in full.
+    expect(planEffects([escalate, first, second, edit], opts(mode('normal'))).run).toHaveLength(4);
+  });
+
   it('drops a queue edit whose escalation was simulated', () => {
     const edit: Effect = { ...queueItem, kind: 'updateReportQueueItem', idempotencyKey: 'e1:queue', dependsOn: 'e1' };
     const plan = planEffects([escalate, edit], opts(mode('normal', true)));
