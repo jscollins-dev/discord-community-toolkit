@@ -24,28 +24,71 @@ describe('intentsFor', () => {
 });
 
 describe('executor', () => {
+  const g = '100000000000000001';
+  const modLog = '100000000000000002';
+  const target = '100000000000000200';
   const calls: string[] = [];
-  const discord: DiscordPort = {
+  const discord = (overrides: Partial<DiscordPort> = {}): DiscordPort => ({
     deleteMessage: async () => void calls.push('delete'),
     timeoutMember: async () => void calls.push('timeout'),
     kickMember: async () => void calls.push('kick'),
     banMember: async () => void calls.push('ban'),
-    sendMessage: async () => void calls.push('send'),
+    sendMessage: async ({ content }) => void calls.push(`send:${content}`),
+    ...overrides,
+  });
+  const normal = async () => ({ killSwitch: 'normal' as const, dryRun: false });
+  const timeout: Effect = { kind: 'timeoutMember', idempotencyKey: 'evt-1:timeout', reason: 'spam', guildId: g, userId: target, durationMs: 1000 };
+  const ban: Effect = { kind: 'banMember', idempotencyKey: 'evt-2:ban', reason: 'raid', guildId: g, userId: target, deleteMessageSeconds: 0 };
+  const banCase: Effect = {
+    kind: 'recordCase',
+    idempotencyKey: 'evt-2:case',
+    reason: 'raid',
+    dependsOn: 'evt-2:ban',
+    case: { guildId: g, type: 'ban', targetUserId: target, actorId: '100000000000000300', ruleId: null, channelId: null, messageLink: null, expiresAt: null, metadata: {} },
+    modLog: { channelId: modLog, summary: 'Ban <@200>: raid' },
   };
-  const timeout: Effect = { kind: 'timeoutMember', idempotencyKey: 'evt-1:timeout', reason: 'spam', guildId: 'g', userId: 'u', durationMs: 1000 };
 
   it('applies an effect once, even if the same event is replayed', async () => {
     calls.length = 0;
-    const executor = createExecutor({ discord, store: createMemoryStore(), mode: async () => ({ killSwitch: 'normal', dryRun: false }) });
+    const executor = createExecutor({ discord: discord(), store: createMemoryStore(), mode: normal });
     await executor.execute([timeout], 'automated');
     const replay = await executor.execute([timeout], 'automated');
     expect(calls).toEqual(['timeout']);
-    expect(replay.skipped[0]?.why).toBe('duplicate');
+    expect(replay.outcomes[0]?.status).toBe('duplicate');
   });
 
-  it('applies nothing punitive from automation while paused', async () => {
+  it('applies an effect once when two deliveries of it run at the same time', async () => {
     calls.length = 0;
-    const executor = createExecutor({ discord, store: createMemoryStore(), mode: async () => ({ killSwitch: 'pause-automation', dryRun: false }) });
+    const executor = createExecutor({ discord: discord(), store: createMemoryStore(), mode: normal });
+    await Promise.all([executor.execute([timeout, banCase], 'manual'), executor.execute([timeout, banCase], 'manual')]);
+    expect(calls).toEqual(['timeout']);
+  });
+
+  it('records no case for a ban that failed', async () => {
+    calls.length = 0;
+    const store = createMemoryStore();
+    const failing = discord({ banMember: async () => Promise.reject(new Error('missing permissions')) });
+    const result = await createExecutor({ discord: failing, store, mode: normal }).execute([ban, banCase], 'manual');
+    expect(result.outcomes.map((o) => [o.effect.kind, o.status])).toEqual([
+      ['banMember', 'failed'],
+      ['recordCase', 'skipped'],
+    ]);
+    expect(store.cases()).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it('numbers the case and posts it once the action succeeded', async () => {
+    calls.length = 0;
+    const store = createMemoryStore();
+    const result = await createExecutor({ discord: discord(), store, mode: normal }).execute([ban, banCase], 'manual');
+    expect(result.outcomes[1]).toMatchObject({ status: 'applied', detail: { caseNumber: 1 } });
+    expect(calls).toEqual(['ban', 'send:Case #1 · Ban <@200>: raid']);
+    expect(store.cases()[0]?.reason).toBe('raid');
+  });
+
+  it('applies nothing from automation while paused', async () => {
+    calls.length = 0;
+    const executor = createExecutor({ discord: discord(), store: createMemoryStore(), mode: async () => ({ killSwitch: 'pause-automation', dryRun: false }) });
     await executor.execute([timeout], 'automated');
     expect(calls).toEqual([]);
   });

@@ -18,7 +18,11 @@ export interface InteractionContext<Config> extends HandlerContext<Config> {
   readonly read: ReadPort;
 }
 
-/** The interaction's answer. Sent whatever the planner does with the effects. */
+/**
+ * The interaction's answer. The handler cannot know whether its effects will apply (the kill switch, a failed
+ * action, a report folded by the store), so the dispatcher may replace it based on the executor's outcomes, and
+ * answers "the bot is in full-stop" itself without calling the handler, except for status and resume.
+ */
 export interface HandlerReply {
   readonly content: string;
   readonly ephemeral: boolean;

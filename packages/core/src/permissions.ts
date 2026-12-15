@@ -24,7 +24,8 @@ export type Feature = 'automod' | 'moderation' | 'reports';
 const BASE: readonly PermissionName[] = ['ViewChannel', 'SendMessages', 'EmbedLinks', 'ReadMessageHistory'];
 
 const BY_FEATURE: Readonly<Record<Feature, readonly PermissionName[]>> = {
-  automod: ['ManageMessages', 'ModerateMembers'],
+  // Phase 1 automod only alerts staff; a slowmode suggestion needs channelControls.
+  automod: [],
   moderation: ['KickMembers', 'BanMembers', 'ModerateMembers', 'ViewAuditLog'],
   reports: [],
 };

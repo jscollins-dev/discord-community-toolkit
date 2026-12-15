@@ -22,9 +22,10 @@ export {
   type ModalFieldSpec,
   type ComponentSpec,
 } from './commands.js';
-export { effectClass, isPunitive, type Effect, type EffectKind, type EffectOf, type EffectClass } from './effects.js';
+export { effectClass, isPunitive, type Effect, type EffectKind, type EffectOf, type EffectClass, type ModLogLine } from './effects.js';
 export {
   CASE_TYPES,
+  REPORT_STATUSES,
   type CaseType,
   type CaseStatus,
   type DmStatus,
@@ -34,14 +35,18 @@ export {
   type CaseRecord,
   type NewCaseNote,
   type ReportStatus,
+  type ReportFields,
   type NewReport,
   type ReportRecord,
-  type ReportPatch,
+  type ReportIntakePolicy,
+  type ReportIntakeResult,
+  type ReportTransition,
+  type TransitionResult,
 } from './records.js';
 export {
   planEffects,
-  idempotencyKeysOf,
   DRY_RUN_MARKER,
+  DRY_RUN_KEY_PREFIX,
   KILL_SWITCH_STATES,
   type KillSwitchState,
   type ExecutionMode,
@@ -49,8 +54,20 @@ export {
   type SkipReason,
   type Plan,
   type PlanOptions,
+  type EffectStatus,
+  type EffectOutcome,
+  type OutcomeDetail,
 } from './policy.js';
-export { systemClock, readPortOf, type Clock, type DiscordPort, type Store, type ReadPort } from './ports.js';
+export {
+  systemClock,
+  readPortOf,
+  killSwitchOf,
+  type Clock,
+  type DiscordPort,
+  type Store,
+  type ReadPort,
+  type ClaimOutcome,
+} from './ports.js';
 export type {
   Handler,
   HandlerContext,

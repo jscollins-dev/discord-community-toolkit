@@ -1,12 +1,20 @@
 import type { MessageButton } from './commands.js';
 import type { Snowflake } from './events.js';
-import type { CaseFields, KillSwitchState, NewReport, ReportPatch } from './records.js';
+import type { CaseFields, KillSwitchState, ReportFields, ReportIntakePolicy, ReportStatus, ReportTransition } from './records.js';
 
 interface EffectBase {
-  /** Same key = same action. The executor applies each key at most once. */
+  /** Same key = same action. The executor claims each key once and never applies it again. */
   readonly idempotencyKey: string;
-  /** Required for every effect; empty reasons are refused by the planner. Goes to Discord's audit log where it can. */
+  /**
+   * Required for every effect; blank reasons are refused by the planner. This is the one reason the effect has:
+   * it goes to Discord's audit log, and it is the stored reason of a case, report, note, resolution or mute.
+   */
   readonly reason: string;
+  /**
+   * Key of an earlier effect in the same batch. This effect runs only if that one was applied, so a case is never
+   * recorded for a ban that failed. Never point at a notifyUser: a DM is best-effort and gates nothing.
+   */
+  readonly dependsOn?: string;
 }
 
 type E<Kind extends string, Fields> = EffectBase & { readonly kind: Kind } & Readonly<Fields>;
@@ -16,6 +24,12 @@ interface StaffPost {
   readonly channelId: Snowflake;
   readonly text: string;
   readonly buttons?: readonly MessageButton[];
+}
+
+/** The mod-log line a record posts once it is stored, or (in dry-run) instead of storing it. */
+export interface ModLogLine {
+  readonly channelId: Snowflake;
+  readonly summary: string;
 }
 
 /**
@@ -32,29 +46,33 @@ export type Effect =
   | E<'unbanMember', { guildId: Snowflake; userId: Snowflake }>
   | E<'setSlowmode', { guildId: Snowflake; channelId: Snowflake; seconds: number }>
   | E<'setChannelLock', { guildId: Snowflake; channelId: Snowflake; locked: boolean }>
-  /** Best-effort DM. Put it before a kick or ban: after one, Discord no longer delivers it. Never fails the batch. */
+  /** Best-effort DM. Put it before a kick or ban: after one, Discord no longer delivers it. */
   | E<'notifyUser', { guildId: Snowflake; userId: Snowflake; text: string }>
   // staff posts
   | E<'sendModLog', { guildId: Snowflake; channelId: Snowflake; text: string }>
   | E<'postReportQueueItem', StaffPost & { guildId: Snowflake; reportId: string }>
   | E<'updateReportQueueItem', StaffPost & { guildId: Snowflake; reportId: string }>
-  // records
+  // records that stay live in dry-run
+  /** The note's text is the effect's reason. */
+  | E<'addCaseNote', { guildId: Snowflake; caseNumber: number; authorId: Snowflake }>
+  /** The report's reason is the effect's reason. The store decides created / folded / cooldown / muted. */
+  | E<'submitReport', { report: ReportFields; policy: ReportIntakePolicy }>
+  /** Claim, resolve or dismiss. The resolution reason is the effect's reason. */
+  | E<'transitionReport', Omit<ReportTransition, 'reason'>>
+  // records that become a "[DRY RUN]" mod-log line in dry-run
   | E<
       'recordCase',
       {
         case: CaseFields;
-        /** The executor allocates the number, then posts "Case #N" and the summary to this channel. */
-        modLog: { channelId: Snowflake; summary: string };
+        /** The executor allocates the number, then posts "Case #N" and the summary here. */
+        modLog: ModLogLine;
         /** Key of a notifyUser effect in the same batch; its outcome goes on the case as metadata.dm. */
         dmKey?: string;
-        /** For a report escalation: the report that gets this case's number. */
-        reportId?: string;
       }
     >
-  | E<'addCaseNote', { guildId: Snowflake; caseNumber: number; authorId: Snowflake; text: string }>
-  | E<'createReport', { report: NewReport }>
-  | E<'updateReport', { guildId: Snowflake; reportId: string; patch: ReportPatch }>
-  | E<'muteReportIntake', { guildId: Snowflake; userId: Snowflake; muted: boolean; actorId: Snowflake }>
+  /** Opens a case and marks the report escalated with its number, in one step, if the report is still in `from`. */
+  | E<'escalateReport', { guildId: Snowflake; reportId: string; from: readonly ReportStatus[]; case: CaseFields; modLog: ModLogLine }>
+  | E<'muteReportIntake', { guildId: Snowflake; userId: Snowflake; muted: boolean; actorId: Snowflake; modLog: ModLogLine }>
   // control
   | E<'setKillSwitch', { guildId: Snowflake; state: KillSwitchState; actorId: Snowflake }>;
 
@@ -65,8 +83,9 @@ export type EffectOf<K extends EffectKind> = Extract<Effect, { kind: K }>;
  * How the planner treats an effect:
  * external: member, channel and DM actions. Skipped in dry-run.
  * staff-post: mod-log and report queue messages. Posted in dry-run, with a marker.
- * record: cases, notes, reports. Notes and reports are kept in dry-run; a case is not (see planEffects).
- * control: kill-switch changes and their case. Always allowed.
+ * record: notes, report intake and staff moves stay live in dry-run; cases, escalations and intake mutes become a
+ *   marked mod-log line instead.
+ * control: kill-switch changes. See planEffects for when they pass.
  */
 export type EffectClass = 'external' | 'staff-post' | 'record' | 'control';
 
@@ -83,16 +102,16 @@ const CLASS: Readonly<Record<EffectKind, EffectClass>> = {
   sendModLog: 'staff-post',
   postReportQueueItem: 'staff-post',
   updateReportQueueItem: 'staff-post',
-  recordCase: 'record',
   addCaseNote: 'record',
-  createReport: 'record',
-  updateReport: 'record',
+  submitReport: 'record',
+  transitionReport: 'record',
+  recordCase: 'record',
+  escalateReport: 'record',
   muteReportIntake: 'record',
   setKillSwitch: 'control',
 };
 
 export function effectClass(effect: Effect): EffectClass {
-  if (effect.kind === 'recordCase' && effect.case.type === 'killswitch') return 'control';
   return CLASS[effect.kind];
 }
 

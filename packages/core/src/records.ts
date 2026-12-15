@@ -2,8 +2,8 @@ import type { Snowflake } from './events.js';
 
 /**
  * normal: effects apply.
- * pause-automation: every effect from automation (punitive actions and alerts) is skipped; moderators act as usual.
- * full-stop: nothing is applied except kill-switch changes (so a moderator can resume) and their case.
+ * pause-automation: every effect from automation is skipped; moderators act as usual.
+ * full-stop: nothing is applied except a moderator's resume to normal and its case.
  */
 export type KillSwitchState = 'normal' | 'pause-automation' | 'full-stop';
 
@@ -39,7 +39,10 @@ export type DmStatus = 'sent' | 'failed' | 'skipped';
  */
 export type CaseMetadata = Readonly<Record<string, string | number | boolean | null>>;
 
-/** The facts a case records. The store adds the number. */
+/**
+ * The facts a case records, apart from its reason: the reason is the recordCase effect's own reason, so there is
+ * one value to validate and store.
+ */
 export interface CaseFields {
   readonly guildId: Snowflake;
   readonly type: CaseType;
@@ -49,7 +52,6 @@ export interface CaseFields {
   readonly actorId: Snowflake | null;
   /** The automod rule, when one opened the case. */
   readonly ruleId: string | null;
-  readonly reason: string;
   readonly channelId: Snowflake | null;
   /** Only a link a moderator or reporter supplied; never the message's text. */
   readonly messageLink: string | null;
@@ -59,11 +61,10 @@ export interface CaseFields {
 }
 
 export interface NewCase extends CaseFields {
-  /** The recordCase effect's key: creating the same case twice returns the first one. */
-  readonly idempotencyKey: string;
+  readonly reason: string;
 }
 
-export interface CaseRecord extends CaseFields {
+export interface CaseRecord extends NewCase {
   readonly caseNumber: number;
   readonly status: CaseStatus;
   readonly createdAt: Date;
@@ -79,21 +80,27 @@ export interface NewCaseNote {
 
 export type ReportStatus = 'open' | 'claimed' | 'resolved' | 'dismissed' | 'escalated';
 
-export interface NewReport {
+export const REPORT_STATUSES: readonly ReportStatus[] = ['open', 'claimed', 'resolved', 'dismissed', 'escalated'];
+
+/** A report as filed, apart from its reason (the submitReport effect's reason). */
+export interface ReportFields {
   /** The /report interaction ID: unique, and known to the pure handler. */
   readonly reportId: string;
   readonly guildId: Snowflake;
   readonly reporterId: Snowflake;
   readonly reportedUserId: Snowflake;
+  readonly messageLink: string | null;
+}
+
+export interface NewReport extends ReportFields {
   /** The reporter's own words. */
   readonly reason: string;
-  readonly messageLink: string | null;
-  /** Set when this report was folded into an earlier open report on the same member. Kept for cooldowns. */
-  readonly duplicateOf: string | null;
 }
 
 export interface ReportRecord extends NewReport {
   readonly status: ReportStatus;
+  /** Set when this report was folded into an earlier open report on the same member. Kept for cooldowns. */
+  readonly duplicateOf: string | null;
   readonly claimedBy: Snowflake | null;
   readonly resolutionReason: string | null;
   /** How many later reports were folded into this one. */
@@ -105,14 +112,37 @@ export interface ReportRecord extends NewReport {
   readonly createdAt: Date;
 }
 
-/** A change to a report. addDuplicate increments the count, so concurrent duplicates are not lost. */
-export interface ReportPatch {
-  readonly status?: ReportStatus;
-  readonly claimedBy?: Snowflake | null;
-  readonly resolutionReason?: string | null;
-  readonly addDuplicate?: boolean;
-  /** Set by the executor when an escalation's case is created. */
-  readonly caseNumber?: number;
-  /** Set by the executor once the queue message is posted. */
-  readonly queueMessageId?: Snowflake;
+/** The intake rules the store rechecks atomically when a report is submitted. */
+export interface ReportIntakePolicy {
+  /** Minimum time between two reports from the same member. */
+  readonly cooldownSeconds: number;
+  /** An open or claimed report on the same member this recent absorbs the new one. */
+  readonly duplicateWindowSeconds: number;
 }
+
+/**
+ * What submitting a report did. Decided inside the store, so two reports racing cannot both pass a check.
+ * created: a new open report. folded: recorded as a duplicate of `into`, whose count went up.
+ * cooldown / muted: nothing recorded.
+ */
+export type ReportIntakeResult =
+  | { readonly result: 'created' }
+  | { readonly result: 'folded'; readonly into: string }
+  | { readonly result: 'cooldown' }
+  | { readonly result: 'muted' };
+
+/** A staff move on a report: applied only if the report is still in one of `from`. */
+export interface ReportTransition {
+  readonly guildId: Snowflake;
+  readonly reportId: string;
+  readonly from: readonly ReportStatus[];
+  readonly to: 'claimed' | 'resolved' | 'dismissed';
+  readonly actorId: Snowflake;
+  /** Stored as the resolution reason when `to` is resolved or dismissed. */
+  readonly reason: string;
+}
+
+/** conflict: the report was not in `from` (someone else moved it first), or does not exist (status null). */
+export type TransitionResult =
+  | { readonly result: 'applied'; readonly caseNumber?: number }
+  | { readonly result: 'conflict'; readonly status: ReportStatus | null };

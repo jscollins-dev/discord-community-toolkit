@@ -1,6 +1,18 @@
 import type { EffectKind } from './effects.js';
 import type { Snowflake } from './events.js';
-import type { CaseRecord, KillSwitchState, NewCase, NewCaseNote, NewReport, ReportPatch, ReportRecord } from './records.js';
+import type {
+  CaseRecord,
+  KillSwitchState,
+  NewCase,
+  NewCaseNote,
+  NewReport,
+  ReportIntakePolicy,
+  ReportIntakeResult,
+  ReportRecord,
+  ReportStatus,
+  ReportTransition,
+  TransitionResult,
+} from './records.js';
 
 export interface Clock {
   now(): Date;
@@ -17,34 +29,78 @@ export interface DiscordPort {
   sendMessage(input: { channelId: Snowflake; content: string }): Promise<void>;
 }
 
-/** Persistence the toolkit needs. Implemented by the app (Postgres via Drizzle in production). */
+/**
+ * How a claimed key ended. A key claimed and never completed means the process stopped between claim and apply:
+ * the effect is logged, not retried (external effects are at-most-once).
+ */
+export type ClaimOutcome = 'applied' | 'failed';
+
+/**
+ * Persistence the toolkit needs. Implemented by the app (Postgres via Drizzle in production).
+ *
+ * Idempotency keys are unique across the whole store, not per guild. Every write below takes the effect's key and
+ * claims it in the same transaction as the write, so a replay writes nothing and returns undefined (or false).
+ * External effects and staff posts use claimEffect before they are applied and completeEffect after.
+ */
 export interface Store {
-  isEffectDone(idempotencyKey: string): Promise<boolean>;
-  markEffectDone(idempotencyKey: string, kind: EffectKind): Promise<void>;
+  /** Claims a key atomically (insert if absent). True if this call claimed it; false if it was claimed before. */
+  claimEffect(key: string, kind: EffectKind): Promise<boolean>;
+  completeEffect(key: string, outcome: ClaimOutcome): Promise<void>;
 
   /**
-   * Allocates the next case number for the guild and stores the case atomically. Numbers are gap-free per guild
-   * under concurrency. Idempotent: a second call with the same idempotencyKey returns the first case's number.
+   * Allocates the next case number for the guild and stores the case. Numbers are gap-free per guild under
+   * concurrency. undefined when the key was claimed before.
    */
-  createCase(input: NewCase): Promise<{ caseNumber: number }>;
+  createCase(key: string, input: NewCase): Promise<{ caseNumber: number } | undefined>;
+  /** Throws if the case does not exist. false when the key was claimed before. */
+  addCaseNote(key: string, input: NewCaseNote): Promise<boolean>;
   getCase(guildId: Snowflake, caseNumber: number): Promise<CaseRecord | undefined>;
   /** Newest first. */
   listCases(guildId: Snowflake, targetUserId: Snowflake, limit: number): Promise<readonly CaseRecord[]>;
-  addCaseNote(input: NewCaseNote): Promise<void>;
 
-  createReport(input: NewReport): Promise<void>;
+  /**
+   * Files a report, rechecking intake inside the same transaction: muted, then the reporter's cooldown (duplicates
+   * count), then an open or claimed report on the same member within the duplicate window (fold into it and add one
+   * to its count). undefined when the key was claimed before.
+   */
+  submitReport(key: string, input: NewReport, policy: ReportIntakePolicy): Promise<ReportIntakeResult | undefined>;
+  /** Claim, resolve or dismiss, only if the report is still in one of `from`. undefined when the key was claimed before. */
+  transitionReport(key: string, input: ReportTransition): Promise<TransitionResult | undefined>;
+  /**
+   * Opens the case and marks the report escalated with its number, together, only if the report is still in one of
+   * `from`. undefined when the key was claimed before.
+   */
+  escalateReport(
+    key: string,
+    input: { guildId: Snowflake; reportId: string; from: readonly ReportStatus[]; case: NewCase },
+  ): Promise<TransitionResult | undefined>;
+  /** Executor bookkeeping once the queue item is posted. */
+  setReportQueueMessage(guildId: Snowflake, reportId: string, messageId: Snowflake): Promise<void>;
   getReport(guildId: Snowflake, reportId: string): Promise<ReportRecord | undefined>;
-  updateReport(guildId: Snowflake, reportId: string, patch: ReportPatch): Promise<void>;
   /** The newest open or claimed report on this member that is not itself a duplicate. */
   findOpenReport(guildId: Snowflake, reportedUserId: Snowflake): Promise<ReportRecord | undefined>;
-  /** When this member last filed a report, duplicates included. For the per-reporter cooldown. */
+  /** When this member last filed a report, duplicates included. */
   lastReportAt(guildId: Snowflake, reporterId: Snowflake): Promise<Date | undefined>;
-  setReportIntakeMuted(guildId: Snowflake, userId: Snowflake, muted: boolean, actorId: Snowflake): Promise<void>;
+  /** false when the key was claimed before. */
+  setReportIntakeMuted(
+    key: string,
+    input: { guildId: Snowflake; userId: Snowflake; muted: boolean; actorId: Snowflake; reason: string },
+  ): Promise<boolean>;
   isReportIntakeMuted(guildId: Snowflake, userId: Snowflake): Promise<boolean>;
 
-  /** 'normal' when nothing was stored for the guild. */
-  getKillSwitch(guildId: Snowflake): Promise<KillSwitchState>;
-  setKillSwitch(guildId: Snowflake, state: KillSwitchState, actorId: Snowflake): Promise<void>;
+  /** undefined when nothing was stored for the guild: use the config's safety.killSwitch then (see killSwitchOf). */
+  getKillSwitch(guildId: Snowflake): Promise<KillSwitchState | undefined>;
+  /** false when the key was claimed before. */
+  setKillSwitch(key: string, input: { guildId: Snowflake; state: KillSwitchState; actorId: Snowflake }): Promise<boolean>;
+}
+
+/** The kill switch in force: the stored state if a moderator ever set one, otherwise the configured starting state. */
+export async function killSwitchOf(
+  read: Pick<Store, 'getKillSwitch'>,
+  guildId: Snowflake,
+  configured: KillSwitchState,
+): Promise<KillSwitchState> {
+  return (await read.getKillSwitch(guildId)) ?? configured;
 }
 
 const READ_METHODS = [
@@ -57,7 +113,10 @@ const READ_METHODS = [
   'isReportIntakeMuted',
 ] as const satisfies readonly (keyof Store)[];
 
-/** What handlers may read. There are no writes here: handlers change state only by returning effects. */
+/**
+ * What handlers may read. There are no writes here: handlers change state only by returning effects, and decisions
+ * that must not race (report intake, staff moves) are rechecked by the store when the effect runs.
+ */
 export type ReadPort = Pick<Store, (typeof READ_METHODS)[number]>;
 
 /** A ReadPort over a Store that exposes only the read methods, so a handler cannot reach a write by casting. */

@@ -1,6 +1,6 @@
 import { getTableConfig, type PgTable } from 'drizzle-orm/pg-core';
 import { describe, expect, it } from 'vitest';
-import { caseNotes, killSwitch, modCases, reportIntakeMutes, reports, schemaEnums } from './schema.js';
+import { appliedEffects, caseNotes, caseTypeOf, killSwitch, killSwitchStateOf, modCases, reportIntakeMutes, reports, schemaEnums } from './schema.js';
 
 const columns = (table: PgTable) => getTableConfig(table).columns;
 
@@ -36,8 +36,54 @@ describe('every table', () => {
     }
   });
 
-  it('uses the renamed kill switch states', () => {
+  it('uses the renamed kill switch states, reading v0.1.0\'s "off" as normal', () => {
     expect(schemaEnums.KILL_SWITCH_STATES).toEqual(['normal', 'pause-automation', 'full-stop']);
-    expect(columns(killSwitch).find((c) => c.name === 'state')?.enumValues).toEqual(['normal', 'pause-automation', 'full-stop']);
+    expect(killSwitchStateOf('off')).toBe('normal');
+    expect(killSwitchStateOf('pause-automation')).toBe('pause-automation');
+    expect(killSwitchStateOf('garbage')).toBe('full-stop');
+    expect(getTableConfig(killSwitch).checks).toEqual([]);
+  });
+});
+
+describe('integrity', () => {
+  const fks = (table: PgTable) =>
+    getTableConfig(table).foreignKeys.map((fk) => {
+      const ref = fk.reference();
+      return [fk.getName(), ref.columns.map((c) => c.name), getTableConfig(ref.foreignTable).name, ref.foreignColumns.map((c) => c.name)];
+    });
+  const checks = (table: PgTable) => getTableConfig(table).checks.map((c) => c.name).sort();
+
+  it('scopes every reference by guild', () => {
+    expect(fks(caseNotes)).toEqual([['case_notes_case_fk', ['guild_id', 'case_number'], 'mod_cases', ['guild_id', 'case_number']]]);
+    expect(fks(reports)).toEqual([
+      ['reports_case_fk', ['guild_id', 'case_number'], 'mod_cases', ['guild_id', 'case_number']],
+      ['reports_duplicate_of_fk', ['guild_id', 'duplicate_of'], 'reports', ['guild_id', 'report_id']],
+    ]);
+  });
+
+  it('checks states, counts and required fields', () => {
+    expect(checks(modCases)).toEqual(['mod_cases_status_valid', 'mod_cases_type_valid']);
+    expect(checks(reports)).toEqual([
+      'reports_claimed_has_claimer',
+      'reports_closed_has_reason',
+      'reports_duplicate_count_nonnegative',
+      'reports_escalated_has_case',
+      'reports_not_own_duplicate',
+      'reports_status_valid',
+    ]);
+    expect(checks(appliedEffects)).toEqual(['applied_effects_outcome_valid']);
+    expect(checks(caseNotes)).toEqual(['case_notes_text_present']);
+  });
+
+  it('reads v0.1.0 effect rows as applied', () => {
+    const outcome = columns(appliedEffects).find((c) => c.name === 'outcome');
+    expect(outcome?.notNull).toBe(true);
+    expect(outcome?.default).toBe('applied');
+  });
+
+  it('maps legacy case rows to a case type', () => {
+    expect(caseTypeOf({ type: null, action: 'automod' })).toBe('automod-alert');
+    expect(caseTypeOf({ type: null, action: 'ban' })).toBe('ban');
+    expect(caseTypeOf({ type: 'unban', action: 'unban' })).toBe('unban');
   });
 });

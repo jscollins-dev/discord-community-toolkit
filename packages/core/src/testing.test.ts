@@ -1,15 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { readPortOf } from './ports.js';
-import type { NewCase } from './records.js';
+import { killSwitchOf, readPortOf } from './ports.js';
+import type { NewCase, NewReport } from './records.js';
 import { createMemoryStore } from './testing.js';
 
 const g = '100000000000000001';
-const newCase = (key: string, guildId = g): NewCase => ({
-  idempotencyKey: key,
+const other = '100000000000000009';
+const target = '100000000000000200';
+const reporter = '100000000000000400';
+const mod = '100000000000000300';
+
+const newCase = (guildId = g): NewCase => ({
   guildId,
   type: 'warn',
-  targetUserId: '100000000000000200',
-  actorId: '100000000000000300',
+  targetUserId: target,
+  actorId: mod,
   ruleId: null,
   reason: 'spam',
   channelId: null,
@@ -17,58 +21,116 @@ const newCase = (key: string, guildId = g): NewCase => ({
   expiresAt: null,
   metadata: {},
 });
+const policy = { cooldownSeconds: 300, duplicateWindowSeconds: 3600 };
+const report = (reportId: string, reporterId = reporter): NewReport => ({
+  reportId,
+  guildId: g,
+  reporterId,
+  reportedUserId: target,
+  reason: 'fake giveaway',
+  messageLink: null,
+});
 
-describe('memory store cases', () => {
-  it('allocates gap-free numbers per guild under parallel creation', async () => {
+describe('memory store: claims', () => {
+  it('claims a key once, even under parallel calls', async () => {
     const store = createMemoryStore();
-    const other = '100000000000000009';
-    const results = await Promise.all([
-      ...Array.from({ length: 50 }, (_, i) => store.createCase(newCase(`a${i}`))),
-      ...Array.from({ length: 20 }, (_, i) => store.createCase(newCase(`b${i}`, other))),
-    ]);
-    const numbers = (n: number[]) => [...n].sort((a, b) => a - b);
-    expect(numbers(results.slice(0, 50).map((r) => r.caseNumber))).toEqual(Array.from({ length: 50 }, (_, i) => i + 1));
-    expect(numbers(results.slice(50).map((r) => r.caseNumber))).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+    const results = await Promise.all(Array.from({ length: 10 }, () => store.claimEffect('k', 'sendModLog')));
+    expect(results.filter(Boolean)).toHaveLength(1);
+    await store.completeEffect('k', 'applied');
+    expect(store.claims().get('k')).toEqual({ kind: 'sendModLog', outcome: 'applied' });
   });
 
-  it('returns the same case for a replayed key instead of a new number', async () => {
+  it('shares one key space between claims and record writes, across guilds', async () => {
     const store = createMemoryStore();
-    const [first, replay] = await Promise.all([store.createCase(newCase('k')), store.createCase(newCase('k'))]);
-    expect(replay).toEqual(first);
-    expect(store.cases).toHaveLength(1);
-  });
-
-  it('lists a member\'s cases newest first', async () => {
-    const store = createMemoryStore();
-    await store.createCase(newCase('1'));
-    await store.createCase(newCase('2'));
-    const cases = await store.listCases(g, '100000000000000200', 10);
-    expect(cases.map((c) => c.caseNumber)).toEqual([2, 1]);
+    const [a, b] = await Promise.all([store.createCase('k', newCase(g)), store.createCase('k', newCase(other))]);
+    expect([a, b].filter(Boolean)).toHaveLength(1);
+    expect(store.cases()).toHaveLength(1);
+    expect(await store.claimEffect('k', 'sendModLog')).toBe(false);
   });
 });
 
-describe('memory store reports', () => {
-  const report = (reportId: string, duplicateOf: string | null = null) => ({
-    reportId,
-    guildId: g,
-    reporterId: '100000000000000400',
-    reportedUserId: '100000000000000200',
-    reason: 'fake giveaway',
-    messageLink: null,
-    duplicateOf,
+describe('memory store: cases', () => {
+  it('allocates gap-free numbers per guild under parallel creation', async () => {
+    const store = createMemoryStore();
+    const results = await Promise.all([
+      ...Array.from({ length: 50 }, (_, i) => store.createCase(`a${i}`, newCase(g))),
+      ...Array.from({ length: 20 }, (_, i) => store.createCase(`b${i}`, newCase(other))),
+    ]);
+    const sorted = (n: (number | undefined)[]) => [...n].sort((x, y) => (x ?? 0) - (y ?? 0));
+    expect(sorted(results.slice(0, 50).map((r) => r?.caseNumber))).toEqual(Array.from({ length: 50 }, (_, i) => i + 1));
+    expect(sorted(results.slice(50).map((r) => r?.caseNumber))).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
   });
 
-  it('finds the open report on a member, ignoring folded duplicates, and tracks the reporter cooldown', async () => {
-    const at = new Date('2026-01-01T00:00:00Z');
-    const store = createMemoryStore({ now: () => at });
-    await store.createReport(report('r1'));
-    await store.createReport(report('r2', 'r1'));
-    await store.updateReport(g, 'r1', { addDuplicate: true });
-    expect((await store.findOpenReport(g, '100000000000000200'))?.reportId).toBe('r1');
+  it('writes nothing for a replayed key', async () => {
+    const store = createMemoryStore();
+    expect(await store.createCase('k', newCase())).toEqual({ caseNumber: 1 });
+    expect(await store.createCase('k', newCase())).toBeUndefined();
+    expect(store.cases()).toHaveLength(1);
+  });
+
+  it('refuses a note on a missing case, like the foreign key', async () => {
+    const store = createMemoryStore();
+    await expect(store.addCaseNote('n', { guildId: g, caseNumber: 9, authorId: mod, text: 'x' })).rejects.toThrow(/no case/);
+  });
+
+  it('returns copies, so a reader cannot change stored dates or fields', async () => {
+    const store = createMemoryStore();
+    await store.createCase('k', { ...newCase(), expiresAt: new Date('2026-01-02T00:00:00Z') });
+    const read = await store.getCase(g, 1);
+    read?.expiresAt?.setFullYear(2000);
+    (read as { reason: string }).reason = 'changed';
+    const again = await store.getCase(g, 1);
+    expect(again?.expiresAt?.toISOString()).toBe('2026-01-02T00:00:00.000Z');
+    expect(again?.reason).toBe('spam');
+  });
+});
+
+describe('memory store: report intake', () => {
+  it('rechecks muted, cooldown and duplicates atomically', async () => {
+    let now = new Date('2026-01-01T00:00:00Z');
+    const store = createMemoryStore({ now: () => now });
+    const second = '100000000000000401';
+
+    const racing = await Promise.all([store.submitReport('s1', report('r1'), policy), store.submitReport('s2', report('r2'), policy)]);
+    expect(racing).toEqual([{ result: 'created' }, { result: 'cooldown' }]);
+
+    expect(await store.submitReport('s3', report('r3', second), policy)).toEqual({ result: 'folded', into: 'r1' });
     expect((await store.getReport(g, 'r1'))?.duplicateCount).toBe(1);
-    expect(await store.lastReportAt(g, '100000000000000400')).toEqual(at);
-    await store.updateReport(g, 'r1', { status: 'resolved', resolutionReason: 'handled' });
-    expect(await store.findOpenReport(g, '100000000000000200')).toBeUndefined();
+    expect((await store.findOpenReport(g, target))?.reportId).toBe('r1');
+    expect(await store.lastReportAt(g, second)).toEqual(now);
+
+    await store.setReportIntakeMuted('m1', { guildId: g, userId: second, muted: true, actorId: mod, reason: 'report spam' });
+    now = new Date('2026-01-01T01:00:00Z');
+    expect(await store.submitReport('s4', report('r4', second), policy)).toEqual({ result: 'muted' });
+    expect(await store.submitReport('s4', report('r4', second), policy)).toBeUndefined();
+  });
+
+  it('applies a staff move only from the expected state', async () => {
+    const store = createMemoryStore();
+    await store.submitReport('s1', report('r1'), policy);
+    const claim = { guildId: g, reportId: 'r1', from: ['open'] as const, to: 'claimed' as const, actorId: mod, reason: 'claimed' };
+    const [a, b] = await Promise.all([store.transitionReport('t1', claim), store.transitionReport('t2', { ...claim, actorId: reporter })]);
+    expect([a, b]).toEqual([{ result: 'applied' }, { result: 'conflict', status: 'claimed' }]);
+    expect((await store.getReport(g, 'r1'))?.claimedBy).toBe(mod);
+  });
+
+  it('escalates by opening the case and linking it in one step', async () => {
+    const store = createMemoryStore();
+    await store.submitReport('s1', report('r1'), policy);
+    const escalation = { guildId: g, reportId: 'r1', from: ['open', 'claimed'] as const, case: { ...newCase(), type: 'report-escalation' as const } };
+    expect(await store.escalateReport('e1', escalation)).toEqual({ result: 'applied', caseNumber: 1 });
+    expect(await store.escalateReport('e2', escalation)).toEqual({ result: 'conflict', status: 'escalated' });
+    expect(await store.getReport(g, 'r1')).toMatchObject({ status: 'escalated', caseNumber: 1 });
+    expect(store.cases()).toHaveLength(1);
+  });
+});
+
+describe('kill switch', () => {
+  it('uses the configured state until a moderator stores one', async () => {
+    const store = createMemoryStore();
+    expect(await killSwitchOf(store, g, 'full-stop')).toBe('full-stop');
+    await store.setKillSwitch('k1', { guildId: g, state: 'normal', actorId: mod });
+    expect(await killSwitchOf(store, g, 'full-stop')).toBe('normal');
   });
 });
 

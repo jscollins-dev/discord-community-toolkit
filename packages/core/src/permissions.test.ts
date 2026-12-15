@@ -35,3 +35,10 @@ describe('permissionsFor channel controls', () => {
     }
   });
 });
+
+describe('permissionsFor automod', () => {
+  it('asks for nothing beyond the base set: Phase 1 automod only alerts', () => {
+    expect(permissionsFor(['automod'])).toBe(permissionsFor([]));
+    expect(permissionsFor(['automod']) & (Permission.ManageMessages | Permission.ModerateMembers)).toBe(0n);
+  });
+});
