@@ -50,6 +50,29 @@ export interface ExecutorDeps {
    * card's duplicate count. Without it, the handler's text is used and folds only update the store.
    */
   readonly reportQueue?: ReportQueueRenderer;
+  /** Waits between attempts to record an effect's outcome after it ran. Default: 3 attempts, 100 ms then 500 ms. */
+  readonly completionRetryDelaysMs?: readonly number[];
+}
+
+const COMPLETION_RETRY_DELAYS_MS: readonly number[] = [100, 500];
+
+/**
+ * Records an effect's outcome, retrying a few times: after a known Discord success, losing this write would leave
+ * the claim at 'claimed', and a replay could not tell that the action happened. Returns the last error if every
+ * attempt failed. Runs before dependents, but they do not wait on its success: the action itself is known.
+ */
+async function completeWithRetry(store: Store, key: string, outcome: 'applied' | 'failed', delaysMs: readonly number[]): Promise<unknown> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, delaysMs[attempt - 1]));
+    try {
+      await store.completeEffect(key, outcome);
+      return undefined;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  return lastError ?? new Error('completeEffect failed');
 }
 
 type QueueEffect = EffectOf<'postReportQueueItem'> | EffectOf<'updateReportQueueItem'>;
@@ -218,11 +241,9 @@ async function apply(effect: Effect, ctx: ApplyContext, statusOf: ReadonlyMap<st
       failed = true;
       error = actionError;
     }
-    try {
-      await store.completeEffect(key, failed ? 'failed' : 'applied');
-    } catch (completionError) {
-      if (!failed) error ??= completionError;
-    }
+    const completionError = await completeWithRetry(store, key, failed ? 'failed' : 'applied', ctx.completionRetryDelaysMs ?? COMPLETION_RETRY_DELAYS_MS);
+    // Still unrecorded: the claim stays 'claimed', the action is never reissued, and listUnfinishedClaims shows it.
+    if (completionError !== undefined && !failed) error ??= completionError;
     if (failed) return { effect, status: 'failed', error };
     return error === undefined ? { effect, status: 'applied' } : { effect, status: 'applied', error };
   }
