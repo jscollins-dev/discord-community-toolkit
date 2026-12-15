@@ -7,10 +7,16 @@
  */
 import { evaluateMessage, type AutomodRule } from '@dctk/automod';
 import { exampleConfig } from '@dctk/config/examples';
-import { killSwitchOf, systemClock, type MessageCreated } from '@dctk/core';
+import { killSwitchOf, systemClock } from '@dctk/core';
 import { createMemoryStore } from '@dctk/core/testing';
-import { createDiscordJsPort, createExecutor, createGatewayClient, startReadyz } from '@dctk/discord-node';
-import { Events } from 'discord.js';
+import {
+  attachGatewayEvents,
+  createDiscordJsPort,
+  createExecutor,
+  createGatewayClient,
+  errorSummary,
+  startReadyz,
+} from '@dctk/discord-node';
 
 const token = process.env['DISCORD_TOKEN'];
 if (!token) {
@@ -29,25 +35,13 @@ const executor = createExecutor({
   mode: async () => ({ killSwitch: await killSwitchOf(store, config.guildId, config.safety.killSwitch), dryRun: config.safety.dryRun }),
 });
 
-gateway.client.on(Events.MessageCreate, (message) => {
-  if (!message.inGuild() || message.guildId !== config.guildId) return;
-  const event: MessageCreated = {
-    kind: 'message.created',
-    eventId: message.id,
-    guildId: message.guildId,
-    channelId: message.channelId,
-    messageId: message.id,
-    authorId: message.author.id,
-    authorIsBot: message.author.bot,
-    // Empty unless the Message Content intent is on; never stored.
-    ...(config.modules.automod.messageContent ? { content: message.content } : {}),
-    mentionCount: message.mentions.users.size + message.mentions.roles.size,
-    createdAt: message.createdAt,
-  };
-  const effects = evaluateMessage(rules, event, { config, clock: systemClock });
-  void executor.execute(effects, 'automated').then((result) => {
-    for (const { effect, error } of result.failed) console.error(`effect ${effect.kind} failed`, error);
-  });
+// Metadata-only events for the configured guild; message text only if the config opts in, never stored.
+attachGatewayEvents(gateway.client, config, {
+  async onMessageCreated(event) {
+    const effects = evaluateMessage(rules, event, { config, clock: systemClock });
+    const result = await executor.execute(effects, 'automated');
+    for (const { effect, error } of result.failed) console.error(`effect ${effect.kind} failed:`, errorSummary(error));
+  },
 });
 
 const readyz = await startReadyz({

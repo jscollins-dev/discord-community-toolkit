@@ -33,7 +33,16 @@ describe('executor', () => {
     timeoutMember: async () => void calls.push('timeout'),
     kickMember: async () => void calls.push('kick'),
     banMember: async () => void calls.push('ban'),
-    sendMessage: async ({ content }) => void calls.push(`send:${content}`),
+    untimeoutMember: async () => void calls.push('untimeout'),
+    unbanMember: async () => void calls.push('unban'),
+    setSlowmode: async () => void calls.push('slowmode'),
+    setChannelLock: async () => void calls.push('lock'),
+    sendDirectMessage: async () => void calls.push('dm'),
+    sendMessage: async ({ content }) => {
+      calls.push(`send:${content}`);
+      return { messageId: '1' };
+    },
+    editMessage: async () => void calls.push('edit'),
     ...overrides,
   });
   const normal = async () => ({ killSwitch: 'normal' as const, dryRun: false });

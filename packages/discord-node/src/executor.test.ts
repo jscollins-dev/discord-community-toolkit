@@ -1,0 +1,316 @@
+import type { CaseFields, DiscordPort, Effect, ExecutionMode } from '@dctk/core';
+import { createMemoryStore, type MemoryStore } from '@dctk/core/testing';
+import type { Client } from 'discord.js';
+import { describe, expect, it } from 'vitest';
+import { createDiscordJsPort } from './discord-port.js';
+import { createExecutor } from './executor.js';
+
+const G = '100000000000000001';
+const MOD_LOG = '100000000000000002';
+const QUEUE = '100000000000000003';
+const MOD = '300000000000000001';
+const TARGET = '300000000000000002';
+const CHANNEL = '500000000000000001';
+
+type Call = { readonly method: string; readonly input: Record<string, unknown> };
+
+function fakeDiscord(failing: readonly string[] = []) {
+  const calls: Call[] = [];
+  let next = 700;
+  const method =
+    (name: string) =>
+    async (input: object): Promise<never> => {
+      if (failing.includes(name)) throw new Error(`${name} refused`);
+      calls.push({ method: name, input: { ...input } });
+      return undefined as never;
+    };
+  const discord: DiscordPort = {
+    deleteMessage: method('deleteMessage'),
+    timeoutMember: method('timeoutMember'),
+    untimeoutMember: method('untimeoutMember'),
+    kickMember: method('kickMember'),
+    banMember: method('banMember'),
+    unbanMember: method('unbanMember'),
+    setSlowmode: method('setSlowmode'),
+    setChannelLock: method('setChannelLock'),
+    sendDirectMessage: method('sendDirectMessage'),
+    editMessage: method('editMessage'),
+    async sendMessage(input) {
+      if (failing.includes('sendMessage')) throw new Error('sendMessage refused');
+      calls.push({ method: 'sendMessage', input: { ...input } });
+      return { messageId: String(next++) };
+    },
+  };
+  return { discord, calls };
+}
+
+const mode = (m: Partial<ExecutionMode> = {}) => async (): Promise<ExecutionMode> => ({ killSwitch: 'normal', dryRun: false, ...m });
+
+function setup(opts: { failing?: readonly string[]; mode?: Partial<ExecutionMode>; store?: MemoryStore; queue?: boolean } = {}) {
+  const store = opts.store ?? createMemoryStore();
+  const { discord, calls } = fakeDiscord(opts.failing);
+  const executor = createExecutor({
+    discord,
+    store,
+    mode: mode(opts.mode),
+    ...(opts.queue
+      ? { reportQueue: { channelId: QUEUE, render: (r) => ({ content: `Report ${r.reportId} (+${r.duplicateCount})`, buttons: [] }) } }
+      : {}),
+  });
+  return { executor, store, calls, methods: () => calls.map((c) => c.method) };
+}
+
+const caseFields = (type: CaseFields['type'], extra: Partial<CaseFields> = {}): CaseFields => ({
+  guildId: G,
+  type,
+  targetUserId: TARGET,
+  actorId: MOD,
+  ruleId: null,
+  channelId: null,
+  messageLink: null,
+  expiresAt: null,
+  metadata: {},
+  ...extra,
+});
+
+const k = (s: string) => `900000000000000001:${s}`;
+
+const ban: Effect = { kind: 'banMember', idempotencyKey: k('ban'), reason: 'raid', guildId: G, userId: TARGET, deleteMessageSeconds: 0 };
+const dm: Effect = { kind: 'notifyUser', idempotencyKey: k('dm'), reason: 'raid', guildId: G, userId: TARGET, text: 'You were banned: raid' };
+const banCase: Effect = {
+  kind: 'recordCase',
+  idempotencyKey: k('case'),
+  reason: 'raid',
+  dependsOn: k('ban'),
+  dmKey: k('dm'),
+  case: caseFields('ban'),
+  modLog: { channelId: MOD_LOG, summary: 'Ban <@300000000000000002>: raid' },
+};
+
+describe('executor: every effect kind', () => {
+  it('applies member and channel actions through the port with their reasons', async () => {
+    const { executor, methods, calls } = setup();
+    const effects: Effect[] = [
+      { kind: 'untimeoutMember', idempotencyKey: k('untimeout'), reason: 'appeal', guildId: G, userId: TARGET },
+      { kind: 'unbanMember', idempotencyKey: k('unban'), reason: 'appeal', guildId: G, userId: TARGET },
+      { kind: 'setSlowmode', idempotencyKey: k('slow'), reason: 'raid', guildId: G, channelId: CHANNEL, seconds: 30 },
+      { kind: 'setChannelLock', idempotencyKey: k('lock'), reason: 'raid', guildId: G, channelId: CHANNEL, locked: true },
+      { kind: 'timeoutMember', idempotencyKey: k('timeout'), reason: 'spam', guildId: G, userId: TARGET, durationMs: 60_000 },
+      { kind: 'kickMember', idempotencyKey: k('kick'), reason: 'spam', guildId: G, userId: TARGET },
+      { kind: 'deleteMessage', idempotencyKey: k('delete'), reason: 'spam', guildId: G, channelId: CHANNEL, messageId: '600000000000000001' },
+    ];
+    const result = await executor.execute(effects, 'manual');
+    expect(result.outcomes.every((o) => o.status === 'applied')).toBe(true);
+    expect(methods()).toEqual(['untimeoutMember', 'unbanMember', 'setSlowmode', 'setChannelLock', 'timeoutMember', 'kickMember', 'deleteMessage']);
+    expect(calls[2]?.input).toMatchObject({ channelId: CHANNEL, seconds: 30, reason: 'raid' });
+    expect(calls[3]?.input).toMatchObject({ locked: true, reason: 'raid' });
+  });
+
+  it('DMs before a ban, records the case with dm sent, then posts the numbered mod-log line', async () => {
+    const { executor, store, calls } = setup();
+    // The case is listed before the DM: the executor still sends the DM first, so the case knows how it went.
+    const result = await executor.execute([ban, banCase, dm], 'manual');
+    expect(calls.map((c) => c.method)).toEqual(['banMember', 'sendDirectMessage', 'sendMessage']);
+    expect(calls[2]?.input).toMatchObject({ channelId: MOD_LOG, content: 'Case #1 · Ban <@300000000000000002>: raid' });
+    expect(store.cases()[0]).toMatchObject({ caseNumber: 1, reason: 'raid', metadata: { dm: 'sent' } });
+    expect(result.outcomes.find((o) => o.effect.kind === 'recordCase')).toMatchObject({ status: 'applied', detail: { caseNumber: 1, dm: 'sent' } });
+  });
+
+  it('records a failed DM on the case without failing the action', async () => {
+    const { executor, store, methods } = setup({ failing: ['sendDirectMessage'] });
+    const result = await executor.execute([dm, ban, banCase], 'manual');
+    expect(methods()).toEqual(['banMember', 'sendMessage']);
+    expect(store.cases()[0]?.metadata).toEqual({ dm: 'failed' });
+    expect(result.outcomes.map((o) => [o.effect.kind, o.status])).toEqual([
+      ['notifyUser', 'failed'],
+      ['banMember', 'applied'],
+      ['recordCase', 'applied'],
+    ]);
+  });
+
+  it('marks the DM skipped when the batch had none to send', async () => {
+    const { executor, store } = setup();
+    await executor.execute([ban, banCase], 'manual');
+    expect(store.cases()[0]?.metadata).toEqual({ dm: 'skipped' });
+  });
+
+  it('adds a note with the reason as its text', async () => {
+    const { executor, store } = setup();
+    await executor.execute([ban, banCase], 'manual');
+    const note: Effect = { kind: 'addCaseNote', idempotencyKey: k('note'), reason: 'Appealed by email', guildId: G, caseNumber: 1, authorId: MOD };
+    const result = await executor.execute([note], 'manual');
+    expect(result.outcomes[0]?.status).toBe('applied');
+    expect(store.notes()).toEqual([{ guildId: G, caseNumber: 1, authorId: MOD, text: 'Appealed by email' }]);
+  });
+
+  it('mutes report intake and posts its mod-log line', async () => {
+    const { executor, store, calls } = setup();
+    const mute: Effect = {
+      kind: 'muteReportIntake',
+      idempotencyKey: k('mute'),
+      reason: 'report spam',
+      guildId: G,
+      userId: TARGET,
+      muted: true,
+      actorId: MOD,
+      modLog: { channelId: MOD_LOG, summary: 'Report intake muted for <@300000000000000002>' },
+    };
+    await executor.execute([mute], 'manual');
+    expect(await store.isReportIntakeMuted(G, TARGET)).toBe(true);
+    expect(calls[0]?.input).toMatchObject({ content: 'Report intake muted for <@300000000000000002>' });
+  });
+
+  it('sets the kill switch', async () => {
+    const { executor, store } = setup();
+    await executor.execute([{ kind: 'setKillSwitch', idempotencyKey: k('ks'), reason: 'raid', guildId: G, state: 'full-stop', actorId: MOD }], 'manual');
+    expect(await store.getKillSwitch(G)).toBe('full-stop');
+  });
+});
+
+describe('executor: reports', () => {
+  const report = (id: string, reporter: string) => ({ reportId: id, guildId: G, reporterId: reporter, reportedUserId: TARGET, messageLink: null });
+  const submit = (id: string, reporter: string): Effect => ({
+    kind: 'submitReport',
+    idempotencyKey: `${id}:submit`,
+    reason: 'spamming invites',
+    report: report(id, reporter),
+    policy: { cooldownSeconds: 300, duplicateWindowSeconds: 3600 },
+  });
+  const post = (id: string): Effect => ({
+    kind: 'postReportQueueItem',
+    idempotencyKey: `${id}:queue`,
+    reason: 'report',
+    dependsOn: `${id}:submit`,
+    guildId: G,
+    reportId: id,
+    channelId: QUEUE,
+    text: `Report ${id}`,
+    buttons: [{ customId: `report.claim:${id}`, label: 'Claim', style: 'primary' }],
+  });
+
+  it('posts a new report to the queue with buttons and stores the message ID', async () => {
+    const { executor, store, calls } = setup();
+    const result = await executor.execute([submit('r1', '301'), post('r1')], 'manual');
+    expect(result.outcomes.map((o) => o.status)).toEqual(['applied', 'applied']);
+    expect(calls[0]?.input).toMatchObject({ channelId: QUEUE, buttons: [{ customId: 'report.claim:r1' }] });
+    expect((await store.getReport(G, 'r1'))?.queueMessageId).toBe('700');
+  });
+
+  it('folds a duplicate: no new queue item, the original one is re-rendered with the count', async () => {
+    const { executor, calls } = setup({ queue: true });
+    await executor.execute([submit('r1', '301'), post('r1')], 'manual');
+    const result = await executor.execute([submit('r2', '302'), post('r2')], 'manual');
+    expect(result.outcomes.map((o) => [o.effect.kind, o.status])).toEqual([
+      ['submitReport', 'refused'],
+      ['postReportQueueItem', 'skipped'],
+    ]);
+    expect(result.outcomes[0]?.detail).toEqual({ result: 'folded', into: 'r1' });
+    expect(calls.map((c) => c.method)).toEqual(['sendMessage', 'editMessage']);
+    expect(calls[1]?.input).toMatchObject({ channelId: QUEUE, messageId: '700', content: 'Report r1 (+1)' });
+  });
+
+  it('refuses a report inside the cooldown and posts nothing', async () => {
+    const { executor, methods } = setup();
+    await executor.execute([submit('r1', '301'), post('r1')], 'manual');
+    const result = await executor.execute([submit('r3', '301'), post('r3')], 'manual');
+    expect(result.outcomes[0]).toMatchObject({ status: 'refused', detail: { result: 'cooldown' } });
+    expect(methods()).toEqual(['sendMessage']);
+  });
+
+  it('edits the queue item on a staff move, and refuses a move that lost the race', async () => {
+    const { executor, store, calls } = setup();
+    await executor.execute([submit('r1', '301'), post('r1')], 'manual');
+    const claim = (key: string): Effect => ({ kind: 'transitionReport', idempotencyKey: key, reason: 'claim', guildId: G, reportId: 'r1', from: ['open'], to: 'claimed', actorId: MOD });
+    const update: Effect = { kind: 'updateReportQueueItem', idempotencyKey: 'c1:queue', reason: 'claim', dependsOn: 'c1', guildId: G, reportId: 'r1', channelId: QUEUE, text: 'Claimed' };
+    const first = await executor.execute([claim('c1'), update], 'manual');
+    expect(first.outcomes.map((o) => o.status)).toEqual(['applied', 'applied']);
+    expect(calls.at(-1)).toEqual({ method: 'editMessage', input: expect.objectContaining({ messageId: '700', content: 'Claimed' }) });
+    expect((await store.getReport(G, 'r1'))?.claimedBy).toBe(MOD);
+
+    const late = await executor.execute([claim('c2'), { ...update, idempotencyKey: 'c2:queue', dependsOn: 'c2' }], 'manual');
+    expect(late.outcomes.map((o) => o.status)).toEqual(['refused', 'skipped']);
+    expect(late.outcomes[0]?.detail).toEqual({ result: 'conflict', status: 'claimed' });
+  });
+
+  it('escalates to a numbered case and posts it', async () => {
+    const { executor, store, calls } = setup();
+    await executor.execute([submit('r1', '301'), post('r1')], 'manual');
+    const escalate: Effect = {
+      kind: 'escalateReport',
+      idempotencyKey: 'e1',
+      reason: 'repeated invites',
+      guildId: G,
+      reportId: 'r1',
+      from: ['open', 'claimed'],
+      case: caseFields('report-escalation'),
+      modLog: { channelId: MOD_LOG, summary: 'Report r1 escalated' },
+    };
+    const result = await executor.execute([escalate], 'manual');
+    expect(result.outcomes[0]).toMatchObject({ status: 'applied', detail: { result: 'applied', caseNumber: 1 } });
+    expect((await store.getReport(G, 'r1'))?.caseNumber).toBe(1);
+    expect(calls.at(-1)?.input).toMatchObject({ content: 'Case #1 · Report r1 escalated' });
+  });
+});
+
+describe('executor: dry-run, failures and replay', () => {
+  it('applies nothing external in dry-run: no ban, no DM, no case, only a marked mod-log line', async () => {
+    const { executor, store, calls } = setup({ mode: { dryRun: true } });
+    await executor.execute([dm, ban, banCase], 'manual');
+    expect(calls).toEqual([{ method: 'sendMessage', input: { channelId: MOD_LOG, content: '[DRY RUN] Ban <@300000000000000002>: raid' } }]);
+    expect(store.cases()).toEqual([]);
+  });
+
+  it('records no case when the ban fails, and the DM still went out', async () => {
+    const { executor, store, methods } = setup({ failing: ['banMember'] });
+    const result = await executor.execute([dm, ban, banCase], 'manual');
+    expect(result.outcomes.map((o) => [o.effect.kind, o.status])).toEqual([
+      ['notifyUser', 'applied'],
+      ['banMember', 'failed'],
+      ['recordCase', 'skipped'],
+    ]);
+    expect(methods()).toEqual(['sendDirectMessage']);
+    expect(store.cases()).toEqual([]);
+  });
+
+  it('keeps the case when only its mod-log post fails, and reports the error', async () => {
+    const { executor, store } = setup({ failing: ['sendMessage'] });
+    const result = await executor.execute([ban, banCase], 'manual');
+    expect(store.cases()).toHaveLength(1);
+    expect(result.outcomes[1]).toMatchObject({ status: 'applied', detail: { caseNumber: 1 }, error: expect.any(Error) });
+  });
+
+  it('replays a whole batch without applying, DMing, numbering or posting anything twice', async () => {
+    const { executor, store, methods } = setup();
+    await executor.execute([dm, ban, banCase], 'manual');
+    const replay = await executor.execute([dm, ban, banCase], 'manual');
+    expect(replay.outcomes.map((o) => o.status)).toEqual(['duplicate', 'duplicate', 'skipped']);
+    expect(methods()).toEqual(['sendDirectMessage', 'banMember', 'sendMessage']);
+    expect(store.cases()).toHaveLength(1);
+  });
+});
+
+describe('createDiscordJsPort', () => {
+  it('disables mentions on every post, edit and DM', async () => {
+    const sent: unknown[] = [];
+    const channel = {
+      isSendable: () => true,
+      send: async (options: unknown) => {
+        sent.push(options);
+        return { id: '1' };
+      },
+      messages: { edit: async (_id: string, options: unknown) => void sent.push(options) },
+    };
+    const client = {
+      channels: { fetch: async () => channel },
+      users: { send: async (_id: string, options: unknown) => void sent.push(options) },
+    } as unknown as Client;
+    const port = createDiscordJsPort(client);
+    await port.sendMessage({ channelId: QUEUE, content: '@everyone', buttons: [{ customId: 'report.claim:1', label: 'Claim', style: 'primary' }] });
+    await port.editMessage({ channelId: QUEUE, messageId: '1', content: 'x' });
+    await port.sendDirectMessage({ userId: TARGET, content: 'hi' });
+    expect(sent).toHaveLength(3);
+    for (const options of sent) expect(options).toMatchObject({ allowedMentions: { parse: [], repliedUser: false } });
+    expect(sent[0]).toMatchObject({ components: [{ type: 1, components: [{ type: 2, custom_id: 'report.claim:1', style: 1 }] }] });
+    expect(sent[1]).toMatchObject({ components: [] });
+  });
+});

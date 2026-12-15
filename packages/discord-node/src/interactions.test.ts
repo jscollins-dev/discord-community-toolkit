@@ -2,13 +2,15 @@ import { componentCustomId, type CommandHandler, type ComponentSpec, type Effect
 import { createMemoryReadPort, createMemoryStore } from '@dctk/core/testing';
 import { ApplicationCommandOptionType, ComponentType, MessageFlags, type Interaction } from 'discord.js';
 import { describe, expect, it } from 'vitest';
-import type { ExecutionResult, Executor } from './executor.js';
+import type { EffectOutcome } from '@dctk/core';
+import type { Executor } from './executor.js';
 import { toMemberJoined, toMessageCreated } from './gateway-events.js';
 import {
   createInteractionRouter,
   DRY_RUN_NOTE,
   FULL_STOP_REPLY,
   NOT_APPLIED_REPLY,
+  REPORT_COOLDOWN_REPLY,
   toCommandInvoked,
   type CommandInteractionLike,
   type GuildMemberLike,
@@ -150,15 +152,14 @@ function fakeInteraction(kind: 'command' | 'button' | 'modal', extra: Record<str
 const warnEffect: Effect = { kind: 'untimeoutMember', idempotencyKey: 'i:untimeout', reason: 'r', guildId: GUILD, userId: '3' };
 const dm: Effect = { kind: 'notifyUser', idempotencyKey: 'i:dm', reason: 'r', guildId: GUILD, userId: '3', text: 'hi' };
 
-function setup(result: Partial<ExecutionResult>, handler?: CommandHandler, killSwitch: 'normal' | 'full-stop' = 'normal') {
+function setup(outcomes: EffectOutcome[], handler?: CommandHandler) {
   const store = createMemoryStore();
-  void store.setKillSwitch(GUILD, killSwitch, OWNER);
   const executed: Effect[][] = [];
   const executor: Executor = {
     async execute(effects, origin) {
       expect(origin).toBe('manual');
       executed.push([...effects]);
-      return { run: [], skipped: [], failed: [], ...result };
+      return { run: [], skipped: [], outcomes, failed: outcomes.flatMap((o) => (o.status === 'failed' ? [{ effect: o.effect, error: o.error }] : [])) };
     },
   };
   const context: InteractionContext<unknown> = { config: {}, clock: { now: () => new Date() }, read: createMemoryReadPort(store) };
@@ -194,7 +195,7 @@ function setup(result: Partial<ExecutionResult>, handler?: CommandHandler, killS
 
 describe('createInteractionRouter', () => {
   it('answers a command with no effects directly, ephemeral as asked, with mentions off', async () => {
-    const { router, executed } = setup({});
+    const { router, executed } = setup([]);
     const { interaction, calls } = fakeInteraction('command', { commandName: 'lookup' });
     await router(interaction);
     expect(executed).toEqual([]);
@@ -202,7 +203,7 @@ describe('createInteractionRouter', () => {
   });
 
   it('defers, runs the effects as manual, then edits in the handler reply', async () => {
-    const { router, executed } = setup({ run: [warnEffect] });
+    const { router, executed } = setup([{ effect: warnEffect, status: 'applied' }]);
     const { interaction, calls } = fakeInteraction('command', { commandName: 'untimeout' });
     await router(interaction);
     expect(executed).toEqual([[warnEffect]]);
@@ -213,17 +214,18 @@ describe('createInteractionRouter', () => {
   });
 
   it('replaces the reply in full-stop and keeps it private', async () => {
-    const { router } = setup({ skipped: [{ effect: warnEffect, why: 'full-stop' }] }, undefined, 'full-stop');
+    const { router } = setup([{ effect: warnEffect, status: 'skipped', why: 'full-stop' }]);
     const { interaction, calls } = fakeInteraction('command', { commandName: 'untimeout' });
     await router(interaction);
     expect(calls).toEqual([
-      ['deferReply', { flags: MessageFlags.Ephemeral }],
-      ['editReply', { content: FULL_STOP_REPLY, allowedMentions: { parse: [] } }],
+      ['deferReply', {}],
+      ['deleteReply', undefined],
+      ['followUp', { content: FULL_STOP_REPLY, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } }],
     ]);
   });
 
   it('does not claim success when an effect failed, and says so privately', async () => {
-    const { router } = setup({ failed: [{ effect: warnEffect, error: new Error('Missing Permissions') }] });
+    const { router } = setup([{ effect: warnEffect, status: 'failed', error: new Error('Missing Permissions') }]);
     const { interaction, calls } = fakeInteraction('command', { commandName: 'untimeout' });
     await router(interaction);
     expect(calls.map((c) => c[0])).toEqual(['deferReply', 'deleteReply', 'followUp']);
@@ -231,14 +233,41 @@ describe('createInteractionRouter', () => {
   });
 
   it('ignores a failed DM and marks a dry run', async () => {
-    const { router } = setup({ failed: [{ effect: dm, error: new Error('Cannot send messages to this user') }], skipped: [{ effect: warnEffect, why: 'dry-run' }] });
+    const { router } = setup([{ effect: warnEffect, status: 'skipped', why: 'dry-run' }, { effect: dm, status: 'failed', error: new Error('Cannot send messages to this user') }]);
     const { interaction, calls } = fakeInteraction('command', { commandName: 'untimeout' });
     await router(interaction);
     expect(calls[1]).toEqual(['editReply', { content: `Timeout removed.\n${DRY_RUN_NOTE}`, allowedMentions: { parse: [] } }]);
   });
 
+  it('maps store refusals to plain replies and keeps a folded report acknowledged', async () => {
+    const submit: Effect = {
+      kind: 'submitReport',
+      idempotencyKey: 'i:report',
+      reason: 'spam',
+      report: { reportId: 'i', guildId: GUILD, reporterId: '3', reportedUserId: '4', messageLink: null },
+      policy: { cooldownSeconds: 300, duplicateWindowSeconds: 3600 },
+    };
+    const queue: Effect = { kind: 'postReportQueueItem', idempotencyKey: 'i:queue', reason: 'spam', dependsOn: 'i:report', guildId: GUILD, reportId: 'i', channelId: '5', text: 'Report' };
+    const ack = async () => ({ effects: [submit, queue], reply: { content: 'Thanks, staff will review it.', ephemeral: true } });
+    const run = async (detail: EffectOutcome['detail']) => {
+      const { router } = setup(
+        [
+          { effect: submit, status: 'refused', detail },
+          { effect: queue, status: 'skipped', why: 'dependency-skipped' },
+        ],
+        ack,
+      );
+      const { interaction, calls } = fakeInteraction('command', { commandName: 'untimeout' });
+      await router(interaction);
+      return calls.at(-1)?.[1];
+    };
+    expect(await run({ result: 'cooldown' })).toMatchObject({ content: REPORT_COOLDOWN_REPLY });
+    expect(await run({ result: 'folded', into: 'h' })).toMatchObject({ content: 'Thanks, staff will review it.' });
+    expect(await run({ result: 'conflict', status: 'resolved' })).toMatchObject({ content: 'Nothing changed: that report is already resolved.' });
+  });
+
   it('answers a throwing handler privately and runs nothing', async () => {
-    const { router, executed } = setup({}, async () => {
+    const { router, executed } = setup([], async () => {
       throw new Error('boom');
     });
     const { interaction, calls } = fakeInteraction('command', { commandName: 'untimeout' });
@@ -248,7 +277,7 @@ describe('createInteractionRouter', () => {
   });
 
   it('refuses interactions from another guild and unknown commands', async () => {
-    const { router } = setup({});
+    const { router } = setup([]);
     const other = fakeInteraction('command', { commandName: 'lookup', guildId: '100000000000000999' });
     await router(other.interaction);
     expect(other.calls[0]?.[1]).toMatchObject({ content: expect.stringMatching(/only in the community server/) });
@@ -258,7 +287,7 @@ describe('createInteractionRouter', () => {
   });
 
   it('opens the modal for a button with opensModal, carrying the button argument', async () => {
-    const { router, seen } = setup({});
+    const { router, seen } = setup([]);
     const { interaction, calls } = fakeInteraction('button', { customId: componentCustomId('report.resolve', '900000000000000042') });
     await router(interaction);
     expect(seen).toEqual([]);
@@ -277,7 +306,7 @@ describe('createInteractionRouter', () => {
   });
 
   it('routes a modal submit with its field values, and a plain button to its handler', async () => {
-    const { router, seen, executed } = setup({ run: [warnEffect] });
+    const { router, seen, executed } = setup([{ effect: warnEffect, status: 'applied' }]);
     const modal = fakeInteraction('modal', {
       customId: 'report.resolve-form:900000000000000042',
       fields: { fields: new Map([['reason', { type: ComponentType.TextInput, customId: 'reason', value: 'handled in DMs' }]]) },
@@ -292,7 +321,7 @@ describe('createInteractionRouter', () => {
   });
 
   it('answers a stale button privately', async () => {
-    const { router } = setup({});
+    const { router } = setup([]);
     const { interaction, calls } = fakeInteraction('button', { customId: 'gone.button:1' });
     await router(interaction);
     expect(calls[0]?.[1]).toMatchObject({ content: expect.stringMatching(/no longer available/), flags: MessageFlags.Ephemeral });

@@ -1,4 +1,5 @@
 import {
+  DRY_RUN_KEY_PREFIX,
   parseComponentCustomId,
   type ActorFacts,
   type CommandHandler,
@@ -7,6 +8,7 @@ import {
   type ComponentHandler,
   type ComponentInvoked,
   type ComponentSpec,
+  type EffectOutcome,
   type HandlerReply,
   type HandlerResult,
   type InteractionContext,
@@ -158,19 +160,50 @@ export function toComponentInvoked(interaction: ComponentInteractionLike, fields
 export const FULL_STOP_REPLY = 'The bot is in full-stop: nothing was applied. A moderator can resume it with /killswitch.';
 export const NOT_APPLIED_REPLY = 'This was not fully applied. Check the mod-log for what happened.';
 export const DRY_RUN_NOTE = '[DRY RUN] Nothing was applied to members or channels.';
+export const REPORT_COOLDOWN_REPLY = 'You filed a report a moment ago. Please wait a few minutes before filing another.';
+export const REPORT_NOT_FILED_REPLY = 'Your report could not be filed.';
+
+/** What to say when the store declined an effect. Undefined when the handler's own reply still holds. */
+function refusalReply(outcome: EffectOutcome): string | undefined {
+  const detail = outcome.detail;
+  if (!detail || !('result' in detail)) return NOT_APPLIED_REPLY;
+  switch (detail.result) {
+    case 'folded':
+      return undefined; // recorded on the open report: the reporter's acknowledgement is still true
+    case 'cooldown':
+      return REPORT_COOLDOWN_REPLY;
+    case 'muted':
+      return REPORT_NOT_FILED_REPLY;
+    case 'conflict':
+      return detail.status === null ? 'That report no longer exists.' : `Nothing changed: that report is already ${detail.status}.`;
+    default:
+      return NOT_APPLIED_REPLY;
+  }
+}
 
 /**
- * The reply the member sees once the effects ran. The handler's text is only used when what it describes happened:
- * a full-stop, a failure or a skipped dependent effect replaces it. A DM (notifyUser) never changes the reply.
+ * The reply the member sees once the effects ran. The handler's text is used only when what it describes happened:
+ * full-stop, a failure, a store refusal or a skipped dependent effect replaces it. A DM (notifyUser) never changes
+ * the reply.
  */
 export function replyFor(reply: HandlerReply | undefined, result: ExecutionResult): { content: string; ephemeral: boolean; overridden: boolean } {
   const base = reply ?? { content: 'Done.', ephemeral: true };
-  const counts = (e: { effect: { kind: string } }) => e.effect.kind !== 'notifyUser';
-  if (result.skipped.some((s) => s.why === 'full-stop')) return { content: FULL_STOP_REPLY, ephemeral: true, overridden: true };
-  const notApplied =
-    result.failed.some(counts) || result.skipped.some((s) => counts(s) && s.why !== 'duplicate' && s.why !== 'dry-run');
-  if (notApplied) return { content: NOT_APPLIED_REPLY, ephemeral: true, overridden: true };
-  if (result.skipped.some((s) => s.why === 'dry-run')) return { ...base, content: `${base.content}\n${DRY_RUN_NOTE}`, overridden: false };
+  const outcomes = result.outcomes.filter((o) => o.effect.kind !== 'notifyUser');
+  const replace = (content: string) => ({ content, ephemeral: true, overridden: true });
+  if (outcomes.some((o) => o.why === 'full-stop')) return replace(FULL_STOP_REPLY);
+  const refused = outcomes.find((o) => o.status === 'refused');
+  if (refused) {
+    const text = refusalReply(refused);
+    if (text !== undefined) return replace(text);
+  }
+  const notApplied = outcomes.some(
+    (o) =>
+      o.status === 'failed' ||
+      (o.status === 'skipped' && o.why !== 'dry-run' && !(refused && o.why === 'dependency-skipped')),
+  );
+  if (notApplied) return replace(NOT_APPLIED_REPLY);
+  const dryRun = result.outcomes.some((o) => o.why === 'dry-run' || o.effect.idempotencyKey.startsWith(DRY_RUN_KEY_PREFIX));
+  if (dryRun) return { ...base, content: `${base.content}\n${DRY_RUN_NOTE}`, overridden: false };
   return { ...base, overridden: false };
 }
 
@@ -213,7 +246,7 @@ export function createInteractionRouter<Config>(opts: InteractionRouterOptions<C
   const onError = opts.onError ?? ((label, error) => console.error(`${label} failed:`, errorSummary(error)));
   const componentSpecs = new Map((opts.components ?? []).map((c) => [c.id, c]));
 
-  const respond = async (interaction: Responder, guildId: string, label: string, run: () => Promise<HandlerResult>) => {
+  const respond = async (interaction: Responder, label: string, run: () => Promise<HandlerResult>) => {
     let result: HandlerResult;
     try {
       result = await run();
@@ -227,15 +260,13 @@ export function createInteractionRouter<Config>(opts: InteractionRouterOptions<C
       await interaction.reply({ content: reply.content, ...ephemeralFlag(reply.ephemeral), allowedMentions: NO_MENTIONS });
       return;
     }
-    // Effects can take longer than Discord's three seconds, so defer. In full-stop the answer is private whatever
-    // the handler asked for.
-    const fullStop = (await opts.context.read.getKillSwitch(guildId)) === 'full-stop';
-    const ephemeral = reply.ephemeral || fullStop;
+    // Effects can take longer than Discord's three seconds, so defer.
+    const ephemeral = reply.ephemeral;
     await interaction.deferReply(ephemeralFlag(ephemeral));
     let outcome: ReturnType<typeof replyFor>;
     try {
       const executed = await opts.executor.execute(result.effects, 'manual');
-      for (const { effect, error } of executed.failed) onError(`${label} effect ${effect.kind}`, error);
+      for (const o of executed.outcomes) if (o.error !== undefined) onError(`${label} effect ${o.effect.kind}`, o.error);
       outcome = replyFor(reply, executed);
     } catch (error) {
       onError(`${label} effects`, error);
@@ -263,7 +294,7 @@ export function createInteractionRouter<Config>(opts: InteractionRouterOptions<C
         await interaction.reply({ content: 'Unknown command.', flags: MessageFlags.Ephemeral, allowedMentions: NO_MENTIONS });
         return;
       }
-      await respond(interaction, interaction.guildId, `/${interaction.commandName}`, async () =>
+      await respond(interaction, `/${interaction.commandName}`, async () =>
         handler(toCommandInvoked(interaction), opts.context),
       );
       return;
@@ -300,7 +331,7 @@ export function createInteractionRouter<Config>(opts: InteractionRouterOptions<C
         if (value && 'value' in value && typeof value.value === 'string') fields[field.id] = value.value;
       }
     }
-    await respond(interaction, interaction.guildId, `component ${parsed.id}`, async () =>
+    await respond(interaction, `component ${parsed.id}`, async () =>
       handler(toComponentInvoked(interaction, fields), opts.context),
     );
   };
