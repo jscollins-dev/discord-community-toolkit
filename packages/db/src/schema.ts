@@ -197,10 +197,19 @@ export const reportIntakeMutes = pgTable(
 );
 
 /**
+ * What a record write decided, as stored in applied_effects.result: core's RecordResult (db may not import core).
+ * Small facts only, never message text: { result: 'written', caseNumber? }, an intake decision ('created',
+ * 'folded' with `into`, 'cooldown', 'muted'), or a transition or kill-switch result ('applied' with caseNumber?, or
+ * 'conflict' with `status` or `current`).
+ */
+export type StoredRecordResult = { readonly result: string } & Readonly<Record<string, string | number | null>>;
+
+/**
  * One row per claimed effect key, unique across the store, so a replay cannot apply the same action twice.
  * Claim-before-apply: the row is inserted with outcome 'claimed' before the effect runs, then set to 'applied' or
- * 'failed'. Record effects insert it in the same transaction as their write. Rows written by v0.1.0 (after the
- * effect ran, without an outcome) read as 'applied'.
+ * 'failed'. Record effects insert it in the same transaction as their write, with `result` set to what the write
+ * decided (Store.recordResult reads it back). Rows written by v0.1.0 (after the effect ran, without an outcome)
+ * read as 'applied'.
  */
 export const appliedEffects = pgTable(
   'applied_effects',
@@ -210,6 +219,11 @@ export const appliedEffects = pgTable(
     outcome: text('outcome', { enum: CLAIM_OUTCOMES }).notNull().default('applied'),
     appliedAt: timestamp('applied_at', { withTimezone: true }).notNull().defaultNow(),
     completedAt: timestamp('completed_at', { withTimezone: true }),
+    /**
+     * What a record write decided (StoredRecordResult), written in the same transaction as the record. NULL for
+     * external effects and staff posts, and for rows from v0.1.0, whose inserts do not name this column.
+     */
+    result: jsonb('result').$type<StoredRecordResult>(),
   },
   (t) => [check('applied_effects_outcome_valid', oneOf(t.outcome, CLAIM_OUTCOMES))],
 );

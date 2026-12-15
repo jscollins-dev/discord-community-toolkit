@@ -129,7 +129,9 @@ export interface Store {
    * What the record write that claimed this key decided (createCase, addCaseNote, submitReport, transitionReport,
    * escalateReport, setReportIntakeMuted, setKillSwitch). undefined when no record write claimed it. Lets a replay
    * act on the original result: an applied record satisfies its dependents, a refused one keeps them blocked.
-   * SQL: the result is a jsonb column on the claims row, written in the same transaction as the record.
+   * SQL: applied_effects.result (jsonb, nullable), set by the record write in the same transaction as its claim
+   * row and the record itself; read with SELECT result FROM applied_effects WHERE idempotency_key = $1. NULL (no
+   * record write claimed the key, or a v0.1.0 row) reads as undefined.
    */
   recordResult(key: string): Promise<RecordResult | undefined>;
   /**
