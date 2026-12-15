@@ -18,6 +18,7 @@ import {
   safeError,
   startReadyz,
 } from '@dctk/discord-node';
+import { queueButtons, queueText } from '@dctk/reports';
 
 const token = process.env['DISCORD_TOKEN'];
 if (!token) {
@@ -35,8 +36,11 @@ const executor = createExecutor({
   store,
   // A moderator's stored change wins; until there is one, the configured starting state applies.
   mode: async () => ({ killSwitch: await killSwitchOf(store, config.guildId, config.safety.killSwitch), dryRun: config.safety.dryRun }),
-  // A real app renders cards with @dctk/reports (queueText and queueButtons). This example has no report commands.
-  reportQueue: { channelId: config.channels.reports, render: (report) => ({ content: `Report ${report.reportId} · ${report.status}` }) },
+  // Report cards are rendered from the stored report, so every post and edit shows its latest state and buttons.
+  reportQueue: {
+    channelId: config.channels.reports,
+    render: (report) => ({ content: queueText(report), buttons: queueButtons(report.reportId, report.status) }),
+  },
 });
 
 // Joins and messages take the same automated path: rules, then the executor (kill switch, dry-run, idempotency).

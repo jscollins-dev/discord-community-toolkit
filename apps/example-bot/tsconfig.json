@@ -11,6 +11,7 @@
     { "path": "../../packages/core" },
     { "path": "../../packages/config" },
     { "path": "../../packages/discord-node" },
-    { "path": "../../packages/automod" }
+    { "path": "../../packages/automod" },
+    { "path": "../../packages/reports" }
   ]
 }

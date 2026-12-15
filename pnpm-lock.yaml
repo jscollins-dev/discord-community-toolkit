@@ -212,6 +212,9 @@ importers:
       '@dctk/discord-node':
         specifier: workspace:*
         version: link:../../packages/discord-node
+      '@dctk/reports':
+        specifier: workspace:*
+        version: link:../../packages/reports
       discord.js:
         specifier: 14.28.1
         version: 14.28.1
