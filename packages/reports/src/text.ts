@@ -19,18 +19,27 @@ const STATUS: Readonly<Record<ReportStatus, string>> = {
   escalated: 'Escalated to a case',
 };
 
+/**
+ * Room for each free-text field on a card, counted after mention escaping (which can double a reason's length).
+ * With the labels, IDs, timestamp, count and footer (about 300 characters) and the "[DRY RUN] " marker, a card
+ * stays under Discord's 2000-character limit whatever was typed.
+ */
+export const CARD_LIMITS = { reason: 700, outcome: 600, link: 200 } as const;
+
+const bounded = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+
 /** The staff queue item: reporter, reported member, reason, link if given, time, status. Never message text. */
 export function queueText(view: QueueView): string {
   const lines = [
     `**Report** · ${STATUS[view.status]}${view.claimedBy ? ` by <@${view.claimedBy}>` : ''}`,
     `Reported: ${user(view.reportedUserId)}`,
     `Reporter: ${user(view.reporterId)}`,
-    `Reason: ${quiet(view.reason)}`,
+    `Reason: ${bounded(quiet(view.reason), CARD_LIMITS.reason)}`,
   ];
-  if (view.messageLink) lines.push(`Message: ${view.messageLink}`);
+  if (view.messageLink) lines.push(`Message: ${bounded(view.messageLink, CARD_LIMITS.link)}`);
   lines.push(`Filed: ${time(view.createdAt)}`);
   if (view.duplicateCount > 0) lines.push(`Similar reports since: ${view.duplicateCount}`);
-  if (view.resolutionReason) lines.push(`Outcome: ${quiet(view.resolutionReason)}`);
+  if (view.resolutionReason) lines.push(`Outcome: ${bounded(quiet(view.resolutionReason), CARD_LIMITS.outcome)}`);
   lines.push(`-# Report ${view.reportId}`);
   return lines.join('\n');
 }

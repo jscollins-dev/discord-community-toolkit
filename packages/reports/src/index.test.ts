@@ -8,8 +8,11 @@ import {
   COOLDOWN,
   handleReportCommand,
   handleReportComponent,
+  MAX_REPORT_REASON,
+  MAX_STAFF_REASON,
   MUTED,
   NOT_STAFF,
+  queueText,
   REASON_FIELD,
   REASON_REQUIRED,
   reportCommands,
@@ -361,6 +364,48 @@ describe('replies', () => {
     expect(live.reply?.content).toBe('Escalated to a case.');
     const dry = await w.component(component('e2', button(COMPONENT_IDS.escalateModal), { [REASON_FIELD]: 'x' }), { ...config, safety: { dryRun: true } });
     expect(dry.reply?.content).toBe('Dry run: this report would be escalated to a case.');
+  });
+});
+
+describe('card length', () => {
+  it('stays under 2000 characters with every field at its input maximum, worst-case escaping and the dry-run marker', () => {
+    const maxId = '1'.repeat(20);
+    const text = queueText({
+      reportId: '9'.repeat(20),
+      reporterId: maxId,
+      reportedUserId: maxId,
+      reason: '@'.repeat(MAX_REPORT_REASON),
+      messageLink: `https://canary.discordapp.com/channels/${maxId}/${maxId}/${maxId}`.padEnd(200, '9'),
+      createdAt: at(0),
+      status: 'dismissed',
+      claimedBy: maxId,
+      resolutionReason: '@'.repeat(MAX_STAFF_REASON),
+      duplicateCount: Number.MAX_SAFE_INTEGER,
+    });
+    const card = `[DRY RUN] ${text}`;
+    expect(card.length).toBeLessThan(2000);
+    // Escaping happened before the cut: no bare @ followed by text that could ping.
+    for (const line of text.split('\n').filter((l) => /^(Reason|Outcome): /.test(l))) {
+      expect(line).not.toMatch(/@(?!\u200b|…)/);
+    }
+    expect(text).toContain('…');
+  });
+
+  it('leaves ordinary text untouched', () => {
+    const text = queueText({
+      reportId: 'r1',
+      reporterId: ids.reporter,
+      reportedUserId: ids.reported,
+      reason: 'Posted a fake giveaway link',
+      messageLink: null,
+      createdAt: at(0),
+      status: 'open',
+      claimedBy: null,
+      resolutionReason: null,
+      duplicateCount: 0,
+    });
+    expect(text).toContain('Reason: Posted a fake giveaway link\n');
+    expect(text).not.toContain('…');
   });
 });
 
