@@ -59,7 +59,7 @@ export const DRY_RUN_KEY_PREFIX = 'dry-run:';
 export function planEffects(effects: readonly Effect[], opts: PlanOptions): Plan {
   const run: Effect[] = [];
   const skipped: { effect: Effect; why: SkipReason }[] = [];
-  const state: BatchState = { byKey: new Map(), accepted: new Map(), skippedWhy: new Map(), executionKeys: new Set() };
+  const state: BatchState = { byKey: new Map(), accepted: new Map(), skippedWhy: new Map(), executionKeys: new Set(), suppressed: new Set() };
 
   for (const effect of effects) {
     const result = decide(effect, opts, state);
@@ -98,6 +98,8 @@ interface BatchState {
   readonly accepted: Map<string, Accepted>;
   readonly skippedWhy: Map<string, SkipReason>;
   readonly executionKeys: Set<string>;
+  /** Effects skipped in dry-run because they sit over a simulated record. They keep that flag for their dependents. */
+  readonly suppressed: Set<string>;
 }
 
 function decide(effect: Effect, opts: PlanOptions, state: BatchState): Accepted | SkipReason {
@@ -130,7 +132,15 @@ function decide(effect: Effect, opts: PlanOptions, state: BatchState): Accepted 
   if (opts.mode.dryRun && !killSwitchChange) {
     // A queue post or edit over a simulated record (an escalation that became a "[DRY RUN]" line) would show a
     // state the report never reached: the record's own line describes it.
-    if (dependencyGates && dependency?.overSimulatedRecord && (effect.kind === 'postReportQueueItem' || effect.kind === 'updateReportQueueItem')) {
+    // Anything depending on such a suppressed effect is suppressed too (queue edit B after queue edit A), instead of
+    // running with its prerequisite gone.
+    const overSimulated = dependencyGates && (dependency?.overSimulatedRecord === true || state.suppressed.has(effect.dependsOn ?? ''));
+    if (
+      dependencyGates &&
+      ((overSimulated && (effect.kind === 'postReportQueueItem' || effect.kind === 'updateReportQueueItem')) ||
+        state.suppressed.has(effect.dependsOn ?? ''))
+    ) {
+      state.suppressed.add(key);
       return 'dry-run';
     }
     planned = dryRunVersion(effect);

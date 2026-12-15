@@ -293,6 +293,19 @@ describe('planEffects: dry-run gating', () => {
     expect(planEffects([escalate, first, second, edit], opts(mode('normal'))).run).toHaveLength(4);
   });
 
+  it('also drops a queue edit that depends on a dropped queue edit', () => {
+    const first: Effect = { ...log, idempotencyKey: 'e1:log1', dependsOn: 'e1' };
+    const editA: Effect = { ...queueItem, kind: 'updateReportQueueItem', idempotencyKey: 'e1:queueA', dependsOn: 'e1:log1' };
+    const editB: Effect = { ...queueItem, kind: 'updateReportQueueItem', idempotencyKey: 'e1:queueB', dependsOn: 'e1:queueA' };
+    const plan = planEffects([escalate, first, editA, editB], opts(mode('normal', true)));
+    expect(plan.run.map((e) => e.idempotencyKey)).toEqual([`${DRY_RUN_KEY_PREFIX}e1`, `${DRY_RUN_KEY_PREFIX}e1:log1`]);
+    expect(whys(plan)).toEqual([
+      ['e1:queueA', 'dry-run'],
+      ['e1:queueB', 'dry-run'],
+    ]);
+    expect(planEffects([escalate, first, editA, editB], opts(mode('normal'))).run).toHaveLength(4);
+  });
+
   it('drops a queue edit whose escalation was simulated', () => {
     const edit: Effect = { ...queueItem, kind: 'updateReportQueueItem', idempotencyKey: 'e1:queue', dependsOn: 'e1' };
     const plan = planEffects([escalate, edit], opts(mode('normal', true)));
