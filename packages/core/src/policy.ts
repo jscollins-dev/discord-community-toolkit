@@ -129,21 +129,21 @@ function decide(effect: Effect, opts: PlanOptions, state: BatchState): Accepted 
 
   // Dry-run
   let planned: Effect | undefined = effect;
-  if (opts.mode.dryRun && !killSwitchChange) {
+  if (opts.mode.dryRun) {
+    // Checked before the kill-switch exemption: anything depending on a suppressed effect is suppressed too (queue
+    // edit B after queue edit A), and a kill-switch change, which runs live in dry-run, never runs once its
+    // prerequisite was skipped.
+    const prerequisiteGone =
+      dependencyGates && effect.dependsOn !== undefined && (state.suppressed.has(effect.dependsOn) || (killSwitchChange && !dependency));
     // A queue post or edit over a simulated record (an escalation that became a "[DRY RUN]" line) would show a
     // state the report never reached: the record's own line describes it.
-    // Anything depending on such a suppressed effect is suppressed too (queue edit B after queue edit A), instead of
-    // running with its prerequisite gone.
-    const overSimulated = dependencyGates && (dependency?.overSimulatedRecord === true || state.suppressed.has(effect.dependsOn ?? ''));
-    if (
-      dependencyGates &&
-      ((overSimulated && (effect.kind === 'postReportQueueItem' || effect.kind === 'updateReportQueueItem')) ||
-        state.suppressed.has(effect.dependsOn ?? ''))
-    ) {
+    const queueOverSimulated =
+      dependencyGates && dependency?.overSimulatedRecord === true && (effect.kind === 'postReportQueueItem' || effect.kind === 'updateReportQueueItem');
+    if (prerequisiteGone || queueOverSimulated) {
       state.suppressed.add(key);
       return 'dry-run';
     }
-    planned = dryRunVersion(effect);
+    if (!killSwitchChange) planned = dryRunVersion(effect);
   }
   if (!planned) return 'dry-run';
   const rewritten = planned !== effect;

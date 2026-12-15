@@ -306,6 +306,24 @@ describe('planEffects: dry-run gating', () => {
     expect(planEffects([escalate, first, editA, editB], opts(mode('normal'))).run).toHaveLength(4);
   });
 
+  it('never runs a kill-switch change whose prerequisite was suppressed or skipped', () => {
+    const first: Effect = { ...log, idempotencyKey: 'e1:log1', dependsOn: 'e1' };
+    const edit: Effect = { ...queueItem, kind: 'updateReportQueueItem', idempotencyKey: 'e1:queue', dependsOn: 'e1:log1' };
+    const change: Effect = { ...setKillSwitch('pause-automation', 'k9'), dependsOn: 'e1:queue' };
+    const plan = planEffects([escalate, first, edit, change], opts(mode('normal', true)));
+    expect(plan.run.map((e) => e.idempotencyKey)).toEqual([`${DRY_RUN_KEY_PREFIX}e1`, `${DRY_RUN_KEY_PREFIX}e1:log1`]);
+    expect(whys(plan)).toEqual([
+      ['e1:queue', 'dry-run'],
+      ['k9:set', 'dry-run'],
+    ]);
+    const afterExternal: Effect = { ...setKillSwitch('pause-automation', 'k8'), dependsOn: 'i1:timeout' };
+    expect(whys(planEffects([timeout, afterExternal], opts(mode('normal', true))))).toEqual([
+      ['i1:timeout', 'dry-run'],
+      ['k8:set', 'dry-run'],
+    ]);
+    expect(planEffects([escalate, first, edit, change], opts(mode('normal'))).run).toHaveLength(4);
+  });
+
   it('drops a queue edit whose escalation was simulated', () => {
     const edit: Effect = { ...queueItem, kind: 'updateReportQueueItem', idempotencyKey: 'e1:queue', dependsOn: 'e1' };
     const plan = planEffects([escalate, edit], opts(mode('normal', true)));
