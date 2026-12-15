@@ -2,6 +2,7 @@ import {
   killSwitchOf,
   type CaseFields,
   type CaseMetadata,
+  type CaseRecord,
   type CaseType,
   type CommandHandler,
   type CommandInvoked,
@@ -25,6 +26,11 @@ export const REASON_REQUIRED = 'A reason is required.';
 
 const SNOWFLAKE = /^\d{17,20}$/;
 const CASES_LISTED = 10;
+/** Fetched to tell how many are not shown. */
+const CASES_FETCHED = 50;
+const LIST_REASON_LENGTH = 100;
+/** Under Discord's 2000-character message limit, with room for the "more" line. */
+const LIST_BUDGET = 1_900;
 
 const answer = (content: string, effects: readonly Effect[] = []): HandlerResult => ({ effects, reply: { content, ephemeral: true } });
 
@@ -46,8 +52,12 @@ function reasonOf(event: CommandInvoked): string | undefined {
 /** Keys derive from the interaction ID, so a retried interaction yields the same keys and the executor dedupes. */
 const keyOf = (event: CommandInvoked, part: string) => `${event.interactionId}:${part}`;
 
-function done(ctx: Ctx, applied: string, planned: string): string {
-  return ctx.config.safety?.dryRun ? `Dry run: ${planned} was planned and posted to the mod-log; nothing was applied.` : applied;
+/**
+ * The success reply, or in dry-run what would happen. The dispatcher replaces it when the effects did not apply
+ * (refused, failed, full-stop) and adds its own dry-run note, so this never claims more than the handler knows.
+ */
+function done(ctx: Ctx, applied: string, wouldBe: string): string {
+  return ctx.config.safety?.dryRun ? `Dry run: ${wouldBe}.` : applied;
 }
 
 interface CaseInput {
@@ -94,12 +104,17 @@ interface MemberAction {
   /** Kick, timeout and untimeout need the member in the server; a ban can be made ahead of a join. */
   readonly needsMember: boolean;
   readonly label: string;
+  /**
+   * When the DM goes. after: only once the action applied, so it can say it happened. before: kick and ban, since
+   * Discord stops delivering DMs once the member is gone; worded as pending, because the action may still fail.
+   */
+  readonly dmTiming: 'before' | 'after';
   readonly dmText: string;
   readonly effect?: (base: { idempotencyKey: string; reason: string; guildId: Snowflake; userId: Snowflake }) => Effect;
   readonly expiresAt?: Date;
   readonly metadata?: CaseMetadata;
   readonly applied: string;
-  readonly planned: string;
+  readonly wouldBe: string;
 }
 
 function memberAction(event: CommandInvoked, ctx: Ctx, reason: string, describe: (target: Snowflake) => MemberAction): HandlerResult {
@@ -112,15 +127,27 @@ function memberAction(event: CommandInvoked, ctx: Ctx, reason: string, describe:
 
   const sendDm = ctx.config.modules.moderation.dm;
   const dmKey = keyOf(event, 'dm');
-  const effects: Effect[] = [];
-  // The DM goes first: after a kick or ban Discord no longer delivers it.
-  if (sendDm) {
-    effects.push({ kind: 'notifyUser', idempotencyKey: dmKey, reason, guildId: event.guildId, userId: target.userId, text: `${action.dmText}\nReason: ${quiet(reason)}` });
-  }
   const actionKey = action.effect ? keyOf(event, action.type) : undefined;
+  const caseKey = keyOf(event, 'case');
+  const dm = (dependsOn?: string): Effect => ({
+    kind: 'notifyUser',
+    idempotencyKey: dmKey,
+    ...(dependsOn ? { dependsOn } : {}),
+    reason,
+    guildId: event.guildId,
+    userId: target.userId,
+    text: `${action.dmText}\nReason: ${quiet(reason)}`,
+  });
+  // A warn has no Discord action: the case is the action, so its DM waits for the case and is not recorded on it
+  // (the executor sends a case's dmKey DM before the case itself).
+  const dmOnCase = sendDm && actionKey !== undefined;
+
+  const effects: Effect[] = [];
+  if (sendDm && action.dmTiming === 'before') effects.push(dm());
   if (action.effect && actionKey) {
     effects.push(action.effect({ idempotencyKey: actionKey, reason, guildId: event.guildId, userId: target.userId }));
   }
+  if (sendDm && action.dmTiming === 'after' && actionKey) effects.push(dm(actionKey));
   effects.push(
     recordCase(event, ctx, {
       type: action.type,
@@ -129,11 +156,12 @@ function memberAction(event: CommandInvoked, ctx: Ctx, reason: string, describe:
       ...(action.expiresAt ? { expiresAt: action.expiresAt } : {}),
       metadata: { ...action.metadata, ...(sendDm ? {} : { dm: 'skipped' }) },
       summary: `${action.label} ${user(target.userId)}`,
-      ...(sendDm ? { dmKey } : {}),
+      ...(dmOnCase ? { dmKey } : {}),
       ...(actionKey ? { dependsOn: actionKey } : {}),
     }),
   );
-  return answer(done(ctx, action.applied, action.planned), effects);
+  if (sendDm && !actionKey) effects.push(dm(caseKey));
+  return answer(done(ctx, action.applied, action.wouldBe), effects);
 }
 
 const warn: CommandHandler<ModerationConfig> = (event, ctx) => {
@@ -143,9 +171,10 @@ const warn: CommandHandler<ModerationConfig> = (event, ctx) => {
     type: 'warn',
     needsMember: true,
     label: 'Warn',
+    dmTiming: 'after',
     dmText: 'You have received a warning from the server moderators.',
-    applied: `Warned <@${id}>. The case is in the mod-log.`,
-    planned: `a warning for <@${id}>`,
+    applied: `Warned <@${id}>.`,
+    wouldBe: `<@${id}> would be warned`,
   }));
 };
 
@@ -159,13 +188,14 @@ const timeout: CommandHandler<ModerationConfig> = (event, ctx) => {
     type: 'timeout',
     needsMember: true,
     label: `Timeout (${length})`,
+    dmTiming: 'after',
     dmText: `You have been timed out by the server moderators for ${length}.`,
     effect: (base) => ({ kind: 'timeoutMember', ...base, durationMs }),
     // From the interaction's time, not the clock, so a retry produces the same case.
     expiresAt: new Date(event.createdAt.getTime() + durationMs),
     metadata: { durationMs },
-    applied: `Timed out <@${id}> for ${length}. The case is in the mod-log.`,
-    planned: `a ${length} timeout for <@${id}>`,
+    applied: `Timed out <@${id}> for ${length}.`,
+    wouldBe: `<@${id}> would be timed out for ${length}`,
   }));
 };
 
@@ -176,10 +206,11 @@ const untimeout: CommandHandler<ModerationConfig> = (event, ctx) => {
     type: 'untimeout',
     needsMember: true,
     label: 'Untimeout',
+    dmTiming: 'after',
     dmText: 'Your timeout has been lifted by the server moderators.',
     effect: (base) => ({ kind: 'untimeoutMember', ...base }),
-    applied: `Lifted the timeout for <@${id}>. The case is in the mod-log.`,
-    planned: `lifting the timeout for <@${id}>`,
+    applied: `Lifted the timeout for <@${id}>.`,
+    wouldBe: `the timeout for <@${id}> would be lifted`,
   }));
 };
 
@@ -190,10 +221,11 @@ const kick: CommandHandler<ModerationConfig> = (event, ctx) => {
     type: 'kick',
     needsMember: true,
     label: 'Kick',
-    dmText: 'You have been removed from the server by the moderators.',
+    dmTiming: 'before',
+    dmText: 'You are being removed from the server by the moderators.',
     effect: (base) => ({ kind: 'kickMember', ...base }),
-    applied: `Kicked <@${id}>. The case is in the mod-log.`,
-    planned: `a kick for <@${id}>`,
+    applied: `Kicked <@${id}>.`,
+    wouldBe: `<@${id}> would be kicked`,
   }));
 };
 
@@ -206,11 +238,12 @@ const ban: CommandHandler<ModerationConfig> = (event, ctx) => {
     type: 'ban',
     needsMember: false,
     label: 'Ban',
-    dmText: 'You have been banned from the server by the moderators.',
+    dmTiming: 'before',
+    dmText: 'You are being banned from the server by the moderators.',
     effect: (base) => ({ kind: 'banMember', ...base, deleteMessageSeconds: days * 86_400 }),
     metadata: { deleteMessageDays: days },
-    applied: `Banned <@${id}>. The case is in the mod-log.`,
-    planned: `a ban for <@${id}>`,
+    applied: `Banned <@${id}>.`,
+    wouldBe: `<@${id}> would be banned`,
   }));
 };
 
@@ -219,12 +252,36 @@ const unban: CommandHandler<ModerationConfig> = (event, ctx) => {
   if (!reason) return answer(REASON_REQUIRED);
   const userId = stringOption(event, 'user_id')?.trim() ?? '';
   if (!SNOWFLAKE.test(userId)) return answer('That isn’t a Discord user ID.');
+  const unbanKey = keyOf(event, 'unban');
+  const dmKey = keyOf(event, 'dm');
+  const sendDm = ctx.config.modules.moderation.dm;
   const effects: Effect[] = [
-    { kind: 'unbanMember', idempotencyKey: keyOf(event, 'unban'), reason, guildId: event.guildId, userId },
-    // A banned user shares no server with the bot, so a DM would not arrive.
-    recordCase(event, ctx, { type: 'unban', reason, targetUserId: userId, dependsOn: keyOf(event, 'unban'), metadata: { dm: 'skipped' }, summary: `Unban ${user(userId)}` }),
+    { kind: 'unbanMember', idempotencyKey: unbanKey, reason, guildId: event.guildId, userId },
+    // Best-effort, after the unban applied. A user who shares no server with the bot usually cannot be reached;
+    // the case then records dm: failed.
+    ...(sendDm
+      ? [
+          {
+            kind: 'notifyUser',
+            idempotencyKey: dmKey,
+            dependsOn: unbanKey,
+            reason,
+            guildId: event.guildId,
+            userId,
+            text: `Your ban from the server has been lifted by the moderators.\nReason: ${quiet(reason)}`,
+          } satisfies Effect,
+        ]
+      : []),
+    recordCase(event, ctx, {
+      type: 'unban',
+      reason,
+      targetUserId: userId,
+      dependsOn: unbanKey,
+      ...(sendDm ? { dmKey } : { metadata: { dm: 'skipped' } }),
+      summary: `Unban ${user(userId)}`,
+    }),
   ];
-  return answer(done(ctx, `Unbanned <@${userId}>. The case is in the mod-log.`, `an unban for <@${userId}>`), effects);
+  return answer(done(ctx, `Unbanned <@${userId}>.`, `<@${userId}> would be unbanned`), effects);
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -233,7 +290,7 @@ const unban: CommandHandler<ModerationConfig> = (event, ctx) => {
 function channelAction(
   event: CommandInvoked,
   ctx: Ctx,
-  build: (channelId: Snowflake, reason: string) => { effect: Effect; type: CaseType; label: string; metadata?: CaseMetadata; applied: string; planned: string } | string,
+  build: (channelId: Snowflake, reason: string) => { effect: Effect; type: CaseType; label: string; metadata?: CaseMetadata; applied: string; wouldBe: string } | string,
 ): HandlerResult {
   if (!ctx.config.modules.moderation.channelControls) return answer(CHANNEL_CONTROLS_OFF);
   const reason = reasonOf(event);
@@ -250,7 +307,7 @@ function channelAction(
     ...(action.metadata ? { metadata: action.metadata } : {}),
     summary: `${action.label} ${channel(channelId)}`,
   });
-  return answer(done(ctx, action.applied, action.planned), [action.effect, kase]);
+  return answer(done(ctx, action.applied, action.wouldBe), [action.effect, kase]);
 }
 
 const slowmode: CommandHandler<ModerationConfig> = (event, ctx) =>
@@ -263,8 +320,8 @@ const slowmode: CommandHandler<ModerationConfig> = (event, ctx) =>
       label,
       effect: { kind: 'setSlowmode', idempotencyKey: keyOf(event, 'slowmode'), reason, guildId: event.guildId, channelId, seconds },
       metadata: { seconds },
-      applied: `${label} in ${channel(channelId)}. The case is in the mod-log.`,
-      planned: `${label.toLowerCase()} in ${channel(channelId)}`,
+      applied: `${label} in ${channel(channelId)}.`,
+      wouldBe: seconds === 0 ? `slowmode would be turned off in ${channel(channelId)}` : `slowmode would be set to ${seconds}s in ${channel(channelId)}`,
     };
   });
 
@@ -275,8 +332,8 @@ const lockHandler =
       type: locked ? 'lock' : 'unlock',
       label: locked ? 'Lock' : 'Unlock',
       effect: { kind: 'setChannelLock', idempotencyKey: keyOf(event, locked ? 'lock' : 'unlock'), reason, guildId: event.guildId, channelId, locked },
-      applied: `${locked ? 'Locked' : 'Unlocked'} ${channel(channelId)}. The case is in the mod-log.`,
-      planned: `${locked ? 'locking' : 'unlocking'} ${channel(channelId)}`,
+      applied: `${locked ? 'Locked' : 'Unlocked'} ${channel(channelId)}.`,
+      wouldBe: `${channel(channelId)} would be ${locked ? 'locked' : 'unlocked'}`,
     }));
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -292,10 +349,31 @@ const caseLookup: CommandHandler<ModerationConfig> = async (event, ctx) => {
 const caseList: CommandHandler<ModerationConfig> = async (event, ctx) => {
   const userId = stringOption(event, 'user');
   if (!userId) return answer('I couldn’t find that user.');
-  const cases = await ctx.read.listCases(event.guildId, userId, CASES_LISTED);
+  const cases = await ctx.read.listCases(event.guildId, userId, CASES_FETCHED);
   if (cases.length === 0) return answer(`<@${userId}> has no cases.`);
-  return answer(`Latest ${cases.length} case(s) for ${user(userId)}:\n\n${cases.map(describeCase).join('\n\n')}`);
+  return answer(listCases(userId, cases));
 };
+
+/**
+ * At most CASES_LISTED cases, each with its reason cut short, and never over Discord's 2000-character limit. The
+ * rest are counted; /case shows any one in full.
+ */
+export function listCases(userId: Snowflake, cases: readonly CaseRecord[]): string {
+  const header = `Latest cases for ${user(userId)} (newest first; /case <number> shows one in full):`;
+  const blocks: string[] = [];
+  let length = header.length;
+  for (const c of cases.slice(0, CASES_LISTED)) {
+    const block = describeCase({ ...c, reason: shorten(c.reason, LIST_REASON_LENGTH) });
+    if (length + block.length + 2 > LIST_BUDGET) break;
+    blocks.push(block);
+    length += block.length + 2;
+  }
+  const rest = cases.length - blocks.length;
+  const more = rest <= 0 ? '' : `\n\n…and ${cases.length >= CASES_FETCHED ? `${rest} or more` : rest} more.`;
+  return `${header}\n\n${blocks.join('\n\n')}${more}`;
+}
+
+const shorten = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 
 const note: CommandHandler<ModerationConfig> = async (event, ctx) => {
   const caseNumber = integerOption(event, 'case');
@@ -334,7 +412,8 @@ const DESCRIBE_STATE: Readonly<Record<KillSwitchState, string>> = {
 };
 
 const killSwitch: CommandHandler<ModerationConfig> = async (event, ctx) => {
-  const current = await killSwitchOf(ctx.read, event.guildId, ctx.config.safety?.killSwitch ?? 'normal');
+  const configured = ctx.config.safety?.killSwitch ?? 'normal';
+  const current = await killSwitchOf(ctx.read, event.guildId, configured);
   if (event.subcommand === 'status' || event.subcommand === undefined) return answer(`Kill switch: ${DESCRIBE_STATE[current]}.`);
   const state = KILL_SWITCH_TARGET[event.subcommand];
   if (!state) return answer('Unknown kill-switch option.');
@@ -342,7 +421,17 @@ const killSwitch: CommandHandler<ModerationConfig> = async (event, ctx) => {
   if (!reason) return answer(REASON_REQUIRED);
   if (state === current) return answer(`The kill switch is already ${state}.`);
   const effects: Effect[] = [
-    { kind: 'setKillSwitch', idempotencyKey: keyOf(event, 'killswitch'), reason, guildId: event.guildId, state, actorId: event.actor.userId },
+    // Applied only if the state is still `current` when the store writes it; a racing change makes this a conflict.
+    {
+      kind: 'setKillSwitch',
+      idempotencyKey: keyOf(event, 'killswitch'),
+      reason,
+      guildId: event.guildId,
+      from: current,
+      state,
+      configured,
+      actorId: event.actor.userId,
+    },
     // Depends on the change, so the planner treats it as that change's case (it passes dry-run, and full-stop on resume).
     recordCase(event, ctx, {
       type: 'killswitch',

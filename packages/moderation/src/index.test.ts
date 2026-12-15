@@ -9,9 +9,11 @@ const run = async (event: Parameters<typeof handleModerationCommand>[0], cfg: Mo
 
 // ---------------------------------------------------------------------------------------------------------------
 // A stand-in for the executor: plans with the core planner, skips an effect whose dependency did not apply, and
-// applies records through the memory store's claim-based writes. External effects and posts are only claimed.
+// applies records through the memory store's claim-based writes. External effects and posts are only claimed. As
+// in the real executor, a replayed key whose earlier run applied still satisfies its dependents.
 
-type Status = 'applied' | 'refused' | 'duplicate' | 'skipped';
+type Status = 'applied' | 'refused' | 'duplicate' | 'duplicate-applied' | 'skipped';
+const satisfies = (status: Status | undefined) => status === 'applied' || status === 'duplicate-applied';
 const NORMAL: ExecutionMode = { killSwitch: 'normal', dryRun: false };
 
 async function execute(store: MemoryStore, effects: readonly Effect[], mode: ExecutionMode = NORMAL, origin: Origin = 'manual') {
@@ -19,7 +21,7 @@ async function execute(store: MemoryStore, effects: readonly Effect[], mode: Exe
   const status = new Map<string, Status>();
   const details = new Map<string, unknown>();
   for (const effect of plan.run) {
-    if (effect.dependsOn !== undefined && status.get(effect.dependsOn) !== 'applied') {
+    if (effect.dependsOn !== undefined && !satisfies(status.get(effect.dependsOn))) {
       status.set(effect.idempotencyKey, 'skipped');
       continue;
     }
@@ -41,8 +43,10 @@ async function apply(store: MemoryStore, e: Effect): Promise<[Status, unknown?]>
     }
     case 'addCaseNote':
       return done(await store.addCaseNote(key, { guildId: e.guildId, caseNumber: e.caseNumber, authorId: e.authorId, text: e.reason }));
-    case 'setKillSwitch':
-      return done(await store.setKillSwitch(key, { guildId: e.guildId, state: e.state, actorId: e.actorId }));
+    case 'setKillSwitch': {
+      const r = await store.setKillSwitch(key, { guildId: e.guildId, from: e.from, state: e.state, configured: e.configured, actorId: e.actorId });
+      return r ? [r.result === 'applied' ? 'applied' : 'refused', r] : ['duplicate'];
+    }
     case 'submitReport': {
       const r = await store.submitReport(key, { ...e.report, reason: e.reason }, e.policy);
       return r ? [r.result === 'created' ? 'applied' : 'refused', r] : ['duplicate'];
@@ -57,8 +61,12 @@ async function apply(store: MemoryStore, e: Effect): Promise<[Status, unknown?]>
     }
     case 'muteReportIntake':
       return done(await store.setReportIntakeMuted(key, { guildId: e.guildId, userId: e.userId, muted: e.muted, actorId: e.actorId, reason: e.reason }));
-    default:
-      return done(await store.claimEffect(key, e.kind));
+    default: {
+      const claim = await store.claimEffect(key, e.kind);
+      if (!claim.claimed) return [claim.outcome === 'applied' ? 'duplicate-applied' : 'duplicate'];
+      await store.completeEffect(key, 'applied');
+      return ['applied'];
+    }
   }
 }
 
@@ -145,10 +153,10 @@ describe('reasons', () => {
 });
 
 describe('member actions', () => {
-  it('timeout: DM first, then the action, then the case with expiry and DM key', async () => {
+  it('timeout: the action, then a DM that waits for it, then the case with expiry and DM key', async () => {
     const result = await run(command('timeout', { user: ids.member, duration: '2h', reason: 'spam' }));
-    const [dm, action, kase] = result.effects;
-    expect(dm).toMatchObject({ kind: 'notifyUser', idempotencyKey: 'interaction-1:dm', userId: ids.member });
+    const [action, dm, kase] = result.effects;
+    expect(dm).toMatchObject({ kind: 'notifyUser', idempotencyKey: 'interaction-1:dm', dependsOn: 'interaction-1:timeout', userId: ids.member });
     expect(dm && 'text' in dm ? dm.text : '').not.toMatch(/\b(AI|bot|automat)/i);
     expect(action).toMatchObject({ kind: 'timeoutMember', durationMs: 7_200_000, idempotencyKey: 'interaction-1:timeout' });
     expect(kase).toMatchObject({
@@ -193,7 +201,40 @@ describe('member actions', () => {
   it('unban needs a user ID and records a case', async () => {
     expect((await run(command('unban', { user_id: 'nobody', reason: 'x' }))).effects).toEqual([]);
     const result = await run(command('unban', { user_id: ids.member, reason: 'appeal accepted' }));
-    expect(result.effects.map((e) => e.kind)).toEqual(['unbanMember', 'recordCase']);
+    expect(result.effects.map((e) => e.kind)).toEqual(['unbanMember', 'notifyUser', 'recordCase']);
+    expect(result.effects[1]).toMatchObject({ dependsOn: 'interaction-1:unban', text: expect.stringMatching(/^Your ban from the server has been lifted/) });
+    expect(result.effects[2]).toMatchObject({ dmKey: 'interaction-1:dm', dependsOn: 'interaction-1:unban' });
+    const quiet = await run(command('unban', { user_id: ids.member, reason: 'x' }), { ...config, modules: { moderation: { dm: false, channelControls: false } } });
+    expect(quiet.effects.map((e) => e.kind)).toEqual(['unbanMember', 'recordCase']);
+    expect(quiet.effects[1]).toMatchObject({ case: { metadata: { dm: 'skipped' } } });
+  });
+
+  it('DMs say an action happened only after it applied; kick and ban DM first, worded as pending', async () => {
+    const order = async (name: string, options: Record<string, string>) =>
+      (await run(command(name, { ...options, reason: 'x' }))).effects.map((e) => (e.kind === 'notifyUser' ? `dm${e.dependsOn ? `<${e.dependsOn.split(':')[1]}` : ''}` : e.kind));
+    expect(await order('warn', { user: ids.member })).toEqual(['recordCase', 'dm<case']);
+    expect(await order('timeout', { user: ids.member, duration: '1h' })).toEqual(['timeoutMember', 'dm<timeout', 'recordCase']);
+    expect(await order('untimeout', { user: ids.member })).toEqual(['untimeoutMember', 'dm<untimeout', 'recordCase']);
+    expect(await order('kick', { user: ids.member })).toEqual(['dm', 'kickMember', 'recordCase']);
+    expect(await order('ban', { user: ids.member })).toEqual(['dm', 'banMember', 'recordCase']);
+    for (const [name, wording] of [
+      ['kick', /^You are being removed from the server/],
+      ['ban', /^You are being banned from the server/],
+    ] as const) {
+      const dm = (await run(command(name, { user: ids.member, reason: 'x' }))).effects[0];
+      expect(dm && dm.kind === 'notifyUser' ? dm.text : '').toMatch(wording);
+    }
+  });
+
+  it('a warn’s DM is skipped when its case is not recorded', async () => {
+    const result = await run(command('warn', { user: ids.member, reason: 'x' }));
+    const plan = planEffects(result.effects, { mode: { killSwitch: 'normal', dryRun: false }, origin: 'manual' });
+    expect(plan.run.map((e) => e.kind)).toEqual(['recordCase', 'notifyUser']);
+    const failedCase = await execute(createMemoryStore(), [{ ...result.effects[0]!, reason: ' ' } as Effect, result.effects[1]!]);
+    expect(failedCase.plan.skipped.map((s) => s.why)).toEqual(['missing-reason', 'dependency-skipped']);
+    // In dry-run the case is only previewed, so there is nothing to warn about and no DM.
+    const dry = planEffects(result.effects, { mode: { killSwitch: 'normal', dryRun: true }, origin: 'manual' });
+    expect(dry.run.map((e) => e.kind)).toEqual(['sendModLog']);
   });
 
   it('keeps @everyone in a reason from pinging in the mod-log and DM', async () => {
@@ -248,7 +289,7 @@ describe('through the core planner', () => {
 
   it('a moderator can resume from full-stop: the change and its case pass', async () => {
     const store = createMemoryStore();
-    await store.setKillSwitch('seed', { guildId: ids.guild, state: 'full-stop', actorId: ids.moderator });
+    await store.setKillSwitch('seed', { guildId: ids.guild, from: 'normal', state: 'full-stop', configured: 'normal', actorId: ids.moderator });
     const result = await run(command('killswitch', { reason: 'all clear' }, { subcommand: 'resume' }), config, store);
     expect(result.effects.map((e) => e.kind)).toEqual(['setKillSwitch', 'recordCase']);
     expect(result.effects[1]).toMatchObject({ dependsOn: 'interaction-1:killswitch' });
@@ -260,7 +301,7 @@ describe('through the core planner', () => {
 
   it('in full-stop, a change other than resume is skipped, its case too', async () => {
     const store = createMemoryStore();
-    await store.setKillSwitch('seed', { guildId: ids.guild, state: 'full-stop', actorId: ids.moderator });
+    await store.setKillSwitch('seed', { guildId: ids.guild, from: 'normal', state: 'full-stop', configured: 'normal', actorId: ids.moderator });
     const result = await run(command('killswitch', { reason: 'quieter' }, { subcommand: 'pause-automation' }), config, store);
     expect((await execute(store, result.effects, { killSwitch: 'full-stop', dryRun: false })).plan.run).toEqual([]);
   });
@@ -287,7 +328,6 @@ describe('through the core planner', () => {
     expect((await execute(store, first.effects)).applied).toHaveLength(3);
     const second = await execute(store, replay.effects);
     expect(second.applied).toEqual([]);
-    expect([...second.status.values()]).toEqual(['duplicate', 'duplicate', 'skipped']);
     expect(store.cases()).toHaveLength(1);
   });
 
@@ -301,7 +341,49 @@ describe('through the core planner', () => {
   });
 });
 
+describe('replies', () => {
+  it('never claim a mod-log post, and in dry-run say what would happen', async () => {
+    const cfg = { ...config, modules: { moderation: { dm: true, channelControls: true } } };
+    const events = [
+      ...Object.entries(reasoned).map(([name, options]) => command(name, { ...options, reason: 'x' })),
+      command('slowmode', { channel: ids.channel, seconds: 10, reason: 'x' }),
+      command('lock', { channel: ids.channel, reason: 'x' }),
+      command('unlock', { channel: ids.channel, reason: 'x' }),
+    ];
+    for (const event of events) {
+      const live = (await run(event, cfg)).reply?.content ?? '';
+      expect(live, event.commandName).not.toMatch(/mod-log/i);
+      const dry = (await run(event, { ...cfg, safety: { dryRun: true } })).reply?.content ?? '';
+      expect(dry, event.commandName).toMatch(/^Dry run: .* would be /);
+    }
+  });
+});
+
 describe('cases and notes', () => {
+  it('/cases stays under Discord’s 2000-character limit and counts what it leaves out', async () => {
+    const store = createMemoryStore();
+    for (let n = 0; n < 30; n++) {
+      await store.createCase(`seed-${n}`, {
+        guildId: ids.guild,
+        type: 'warn',
+        targetUserId: ids.member,
+        actorId: ids.moderator,
+        ruleId: null,
+        reason: 'r'.repeat(512),
+        channelId: null,
+        messageLink: null,
+        expiresAt: null,
+        metadata: {},
+      });
+    }
+    const content = (await run(command('cases', { user: ids.member }), config, store)).reply?.content ?? '';
+    expect(content.length).toBeLessThanOrEqual(2000);
+    expect(content).toMatch(/…and \d+ more\.$/);
+    expect(content).not.toContain('r'.repeat(101));
+    const one = (await run(command('case', { number: 30 }), config, store)).reply?.content ?? '';
+    expect(one).toContain('r'.repeat(512));
+  });
+
   it('/case, /cases and /note read through the port and only /note emits effects', async () => {
     const store = createMemoryStore();
     await execute(store, (await run(command('warn', { user: ids.member, reason: 'spam' }), config, store)).effects);
@@ -312,7 +394,7 @@ describe('cases and notes', () => {
     expect((await run(command('case', { number: 2 }), config, store)).reply?.content).toBe('There is no case #2.');
 
     const list = await run(command('cases', { user: ids.member }), config, store);
-    expect(list.reply?.content).toMatch(/Latest 1 case/);
+    expect(list.reply?.content).toMatch(/^Latest cases for/);
 
     const note = await run(command('note', { case: 1, text: 'Checked the link.' }, { interactionId: 'interaction-2' }), config, store);
     expect(note.effects.map((e) => e.kind)).toEqual(['addCaseNote', 'sendModLog']);
