@@ -11,20 +11,16 @@ export interface AutomodConfig {
       readonly joinBurst: {
         readonly joins: number;
         readonly windowSeconds: number;
-        /** Slowmode to apply on a burst. 0 = alert only. */
+        /** Slowmode to suggest on a burst. 0 = alert only. */
         readonly slowmodeSeconds: number;
-        /**
-         * Channels the slowmode goes on. A join has no channel, so with none listed no slowmode is emitted even
-         * when slowmodeSeconds > 0. Not in the toolkit config schema yet; see the PR notes.
-         */
-        readonly slowmodeChannelIds?: readonly Snowflake[];
+        /** Channels the slowmode goes on. A join has no channel of its own. Empty = alert only. */
+        readonly slowmodeChannelIds: readonly Snowflake[];
       };
       readonly rapidPosting: { readonly messages: number; readonly distinctChannels: number; readonly windowSeconds: number };
-      readonly massMention: {
-        readonly mentions: number;
-        /** At most one alert per member per window. Defaults to 60 seconds; not in the config schema yet. */
-        readonly windowSeconds?: number;
-      };
+      /** At most one alert per member per window. */
+      readonly massMention: { readonly mentions: number; readonly windowSeconds: number };
     };
+    /** The join-burst slowmode is a channel change, so it is emitted only with channel controls on. */
+    readonly moderation: { readonly channelControls: boolean };
   };
 }

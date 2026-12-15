@@ -9,7 +9,6 @@ export {
   initialRapidPostingState,
   initialMassMentionState,
   RULE_IDS,
-  DEFAULT_MASS_MENTION_WINDOW_SECONDS,
   type RuleResult,
   type AutomodState,
   type JoinBurstState,

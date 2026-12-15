@@ -13,7 +13,15 @@ export interface RuleResult<S> {
 }
 
 export const RULE_IDS = { joinBurst: 'join-burst', rapidPosting: 'rapid-posting', massMention: 'mass-mention' } as const;
-export const DEFAULT_MASS_MENTION_WINDOW_SECONDS = 60;
+
+/**
+ * When the event happened, from its source timestamp (never later than now), or undefined when it is older than
+ * the window: a Gateway replay of old activity must not count as fresh, start a quiet period, or trigger an alert.
+ */
+function eventTime(source: Date, now: Date, windowMs: number): number | undefined {
+  const t = Math.min(source.getTime(), now.getTime());
+  return now.getTime() - t > windowMs ? undefined : t;
+}
 
 const quietUser = (id: Snowflake) => `<@${id}> (\`${id}\`)`;
 
@@ -65,16 +73,22 @@ export const initialJoinBurstState: JoinBurstState = { joins: [], quietUntil: 0 
 
 export function joinBurst(state: JoinBurstState, event: MemberJoined, config: AutomodConfig, now: Date): RuleResult<JoinBurstState> {
   const rule = config.modules.automod.joinBurst;
-  const t = now.getTime();
   const windowMs = rule.windowSeconds * 1000;
-  if (state.joins.some((j) => j.eventId === event.eventId)) return { state, effects: [] };
-  const joins = [...state.joins.filter((j) => j.at > t - windowMs), { eventId: event.eventId, at: t }];
-  if (joins.length < rule.joins || t < state.quietUntil) return { state: { ...state, joins }, effects: [] };
+  const since = now.getTime() - windowMs;
+  const recent = state.joins.filter((j) => j.at > since);
+  const t = eventTime(event.joinedAt, now, windowMs);
+  if (t === undefined || recent.some((j) => j.eventId === event.eventId)) return { state: { ...state, joins: recent }, effects: [] };
+  const joins = [...recent, { eventId: event.eventId, at: t }];
+  if (joins.length < rule.joins || now.getTime() < state.quietUntil) return { state: { ...state, joins }, effects: [] };
 
   const reason = `${joins.length} joins within ${rule.windowSeconds}s`;
   const key = `${event.eventId}:automod:${RULE_IDS.joinBurst}`;
-  const channels = rule.slowmodeSeconds > 0 ? (rule.slowmodeChannelIds ?? []) : [];
-  const suggestion = channels.length > 0 ? `slowmode ${rule.slowmodeSeconds}s applied; consider /lock` : 'consider /slowmode or /lock';
+  // A slowmode is a live channel change: only with a positive setting, target channels, and channel controls on.
+  const channels = rule.slowmodeSeconds > 0 && config.modules.moderation.channelControls ? rule.slowmodeChannelIds : [];
+  const suggestion =
+    channels.length > 0
+      ? `slowmode ${rule.slowmodeSeconds}s suggested in ${channels.map((c) => `<#${c}>`).join(', ')}; consider /lock`
+      : 'consider /slowmode or /lock';
   const effects: Effect[] = [
     alert({
       key: `${key}:case`,
@@ -100,7 +114,7 @@ export function joinBurst(state: JoinBurstState, event: MemberJoined, config: Au
       }),
     ),
   ];
-  return { state: { joins, quietUntil: t + windowMs }, effects };
+  return { state: { joins, quietUntil: now.getTime() + windowMs }, effects };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -122,10 +136,9 @@ export const initialRapidPostingState: RapidPostingState = { posts: new Map(), q
 export function rapidPosting(state: RapidPostingState, event: MessageCreated, config: AutomodConfig, now: Date): RuleResult<RapidPostingState> {
   if (event.authorIsBot) return { state, effects: [] };
   const rule = config.modules.automod.rapidPosting;
-  const t = now.getTime();
-  const since = t - rule.windowSeconds * 1000;
-  const previous = state.posts.get(event.authorId) ?? [];
-  if (previous.some((p) => p.eventId === event.eventId)) return { state, effects: [] };
+  const windowMs = rule.windowSeconds * 1000;
+  const nowMs = now.getTime();
+  const since = nowMs - windowMs;
 
   // Drop every member's stale posts and expired quiet periods, so the state stays small.
   const posts = new Map<Snowflake, readonly Post[]>();
@@ -133,15 +146,18 @@ export function rapidPosting(state: RapidPostingState, event: MessageCreated, co
     const recent = list.filter((p) => p.at > since);
     if (recent.length > 0) posts.set(userId, recent);
   }
-  const quietUntil = new Map([...state.quietUntil].filter(([, until]) => until > t));
-  const mine = [...(posts.get(event.authorId) ?? []), { eventId: event.eventId, at: t, channelId: event.channelId }];
+  const quietUntil = new Map([...state.quietUntil].filter(([, until]) => until > nowMs));
+  const t = eventTime(event.createdAt, now, windowMs);
+  const previous = posts.get(event.authorId) ?? [];
+  if (t === undefined || previous.some((p) => p.eventId === event.eventId)) return { state: { posts, quietUntil }, effects: [] };
+  const mine = [...previous, { eventId: event.eventId, at: t, channelId: event.channelId }];
   posts.set(event.authorId, mine);
 
   const channels = new Set(mine.map((p) => p.channelId)).size;
   if (mine.length < rule.messages || channels < rule.distinctChannels || quietUntil.has(event.authorId)) {
     return { state: { posts, quietUntil }, effects: [] };
   }
-  quietUntil.set(event.authorId, t + rule.windowSeconds * 1000);
+  quietUntil.set(event.authorId, nowMs + windowMs);
   const reason = `${mine.length} messages in ${channels} channels within ${rule.windowSeconds}s`;
   return {
     state: { posts, quietUntil },
@@ -172,14 +188,15 @@ export interface MassMentionState {
 export const initialMassMentionState: MassMentionState = { quietUntil: new Map() };
 
 export function massMention(state: MassMentionState, event: MessageCreated, config: AutomodConfig, now: Date): RuleResult<MassMentionState> {
-  if (event.authorIsBot) return { state, effects: [] };
   const rule = config.modules.automod.massMention;
-  const t = now.getTime();
-  if (event.mentionCount < rule.mentions) return { state, effects: [] };
-  const quietUntil = new Map([...state.quietUntil].filter(([, until]) => until > t));
-  if (quietUntil.has(event.authorId)) return { state: { quietUntil }, effects: [] };
-  const windowSeconds = rule.windowSeconds ?? DEFAULT_MASS_MENTION_WINDOW_SECONDS;
-  quietUntil.set(event.authorId, t + windowSeconds * 1000);
+  const windowMs = rule.windowSeconds * 1000;
+  const nowMs = now.getTime();
+  // Expired quiet periods go on every message, so the map stays small.
+  const quietUntil = new Map([...state.quietUntil].filter(([, until]) => until > nowMs));
+  if (event.authorIsBot || event.mentionCount < rule.mentions || eventTime(event.createdAt, now, windowMs) === undefined || quietUntil.has(event.authorId)) {
+    return { state: { quietUntil }, effects: [] };
+  }
+  quietUntil.set(event.authorId, nowMs + windowMs);
   const reason = `${event.mentionCount} mentions in one message`;
   return {
     state: { quietUntil },

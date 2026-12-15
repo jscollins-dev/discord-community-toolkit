@@ -51,16 +51,24 @@ describe('join burst', () => {
     expect(feed([...joins, join(8), join(8)]).effects).toEqual([]);
   });
 
-  it('emits a slowmode only when slowmodeSeconds > 0 and channels are configured', () => {
+  it('emits a slowmode only with slowmodeSeconds > 0, target channels and channel controls on; the alert says suggested', () => {
     const events = Array.from({ length: 10 }, (_, n) => join(n));
-    const withSeconds = (slowmodeSeconds: number, slowmodeChannelIds?: string[]): AutomodConfig => ({
+    const withSlowmode = (slowmodeSeconds: number, slowmodeChannelIds: string[], channelControls = true): AutomodConfig => ({
       ...config,
-      modules: { automod: { ...config.modules.automod, joinBurst: { ...config.modules.automod.joinBurst, slowmodeSeconds, ...(slowmodeChannelIds ? { slowmodeChannelIds } : {}) } } },
+      modules: {
+        automod: { ...config.modules.automod, joinBurst: { ...config.modules.automod.joinBurst, slowmodeSeconds, slowmodeChannelIds } },
+        moderation: { channelControls },
+      },
     });
-    expect(feed(events, withSeconds(0, [ids.channels[0]])).effects.map((e) => e.kind)).toEqual(['recordCase']);
-    expect(feed(events, withSeconds(30)).effects.map((e) => e.kind)).toEqual(['recordCase']);
-    const on = feed(events, withSeconds(30, [ids.channels[0]])).effects;
+    expect(feed(events, withSlowmode(0, [ids.channels[0]])).effects.map((e) => e.kind)).toEqual(['recordCase']);
+    expect(feed(events, withSlowmode(30, [])).effects.map((e) => e.kind)).toEqual(['recordCase']);
+    expect(feed(events, withSlowmode(30, [ids.channels[0]], false)).effects.map((e) => e.kind)).toEqual(['recordCase']);
+    const on = feed(events, withSlowmode(30, [ids.channels[0]])).effects;
     expect(on[1]).toMatchObject({ kind: 'setSlowmode', channelId: ids.channels[0], seconds: 30 });
+    const alert = on[0];
+    if (alert?.kind !== 'recordCase') throw new Error('no alert');
+    expect(alert.modLog.summary).toContain('suggested');
+    expect(alert.modLog.summary).not.toMatch(/applied/i);
 
     // The slowmode is external: dry-run and pause-automation stop it.
     expect(planEffects(on, { mode: { killSwitch: 'normal', dryRun: true }, origin: 'automated', isDone: () => false }).run.map((e) => e.kind)).toEqual(['sendModLog']);
@@ -107,6 +115,40 @@ describe('mass mention', () => {
   });
 });
 
+describe('stale replays', () => {
+  it('an old message replayed after its window is not counted and cannot trigger an alert', () => {
+    // 7 fresh messages across channels, then a replay of a message from 10 minutes ago: still under the threshold.
+    const fresh = Array.from({ length: 7 }, (_, n) => message(n, { createdAt: at(600 + n) }));
+    const old = message(99, { createdAt: at(0) });
+    let state = feed(fresh).state;
+    const replay = runAutomod(state, old, config, at(607));
+    expect(replay.effects).toEqual([]);
+    state = replay.state;
+    expect(state.rapidPosting.posts.get(ids.member)).toHaveLength(7);
+    expect(runAutomod(state, message(8, { createdAt: at(608) }), config, at(608)).effects).toHaveLength(1);
+  });
+
+  it('a stale mass-mention replay neither alerts nor blocks a fresh alert', () => {
+    const replay = runAutomod(initialAutomodState, message(1, { mentionCount: 50, createdAt: at(0) }), config, at(600));
+    expect(replay.effects).toEqual([]);
+    expect(replay.state.massMention.quietUntil.size).toBe(0);
+    expect(runAutomod(replay.state, message(2, { mentionCount: 50, createdAt: at(600) }), config, at(600)).effects).toHaveLength(1);
+  });
+
+  it('a stale join replay is not counted', () => {
+    const joins = Array.from({ length: 9 }, (_, n) => ({ ...join(n), joinedAt: at(600 + n) }));
+    const { state } = feed(joins);
+    expect(runAutomod(state, { ...join(50), joinedAt: at(0) }, config, at(609)).effects).toEqual([]);
+  });
+
+  it('expired mention quiet periods are pruned on ordinary messages', () => {
+    const { state } = feed([message(1, { mentionCount: 50, createdAt: at(0) })]);
+    expect(state.massMention.quietUntil.size).toBe(1);
+    const later = runAutomod(state, message(2, { authorId: ids.other, createdAt: at(120) }), config, at(120));
+    expect(later.state.massMention.quietUntil.size).toBe(0);
+  });
+});
+
 describe('automod output', () => {
   it('is alerts only: never a timeout, kick, ban or delete, and never message text', () => {
     const events = [
@@ -115,7 +157,10 @@ describe('automod output', () => {
     ];
     const cfg: AutomodConfig = {
       ...config,
-      modules: { automod: { ...config.modules.automod, joinBurst: { ...config.modules.automod.joinBurst, slowmodeSeconds: 10, slowmodeChannelIds: [ids.channels[0]] } } },
+      modules: {
+        automod: { ...config.modules.automod, joinBurst: { ...config.modules.automod.joinBurst, slowmodeSeconds: 10, slowmodeChannelIds: [ids.channels[0]] } },
+        moderation: { channelControls: true },
+      },
     };
     const { effects } = feed(events, cfg);
     expect(effects.length).toBeGreaterThan(0);

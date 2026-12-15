@@ -14,10 +14,11 @@ export const config: AutomodConfig = {
   channels: { modLog: ids.modLog },
   modules: {
     automod: {
-      joinBurst: { joins: 10, windowSeconds: 60, slowmodeSeconds: 0 },
+      joinBurst: { joins: 10, windowSeconds: 60, slowmodeSeconds: 0, slowmodeChannelIds: [] },
       rapidPosting: { messages: 8, distinctChannels: 3, windowSeconds: 30 },
-      massMention: { mentions: 10 },
+      massMention: { mentions: 10, windowSeconds: 60 },
     },
+    moderation: { channelControls: false },
   },
 };
 
