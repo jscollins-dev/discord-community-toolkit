@@ -44,6 +44,12 @@ export type ClaimOutcome = 'applied' | 'failed';
  * never applies the effect again, but a previous 'applied' still satisfies effects that depend on it, so a case
  * lost after its ban succeeded is recorded on replay.
  */
+export interface UnfinishedClaim {
+  readonly key: string;
+  readonly kind: EffectKind;
+  readonly claimedAt: Date;
+}
+
 export type ClaimResult = { readonly claimed: true } | { readonly claimed: false; readonly outcome: ClaimOutcome | 'claimed' };
 
 /**
@@ -57,6 +63,13 @@ export interface Store {
   /** Claims a key atomically (insert if absent). */
   claimEffect(key: string, kind: EffectKind): Promise<ClaimResult>;
   completeEffect(key: string, outcome: ClaimOutcome): Promise<void>;
+  /**
+   * Claims still at 'claimed' that were made before `olderThan`: the process stopped, or could not record the
+   * outcome, after claiming. Their action may or may not have happened, so they are never retried automatically;
+   * the app logs them for a moderator to reconcile (for example, a ban whose case is missing).
+   * SQL: select idempotency_key, kind, applied_at from applied_effects where outcome = 'claimed' and applied_at < $1.
+   */
+  listUnfinishedClaims(olderThan: Date): Promise<readonly UnfinishedClaim[]>;
 
   /**
    * Allocates the next case number for the guild and stores the case. Numbers are gap-free per guild under

@@ -49,8 +49,8 @@ export const DRY_RUN_KEY_PREFIX = 'dry-run:';
  * 2. An effect whose dependsOn was skipped (other than by dry-run) is skipped. A notifyUser gates nothing.
  * 3. full-stop skips everything except a moderator's setKillSwitch to normal and the killswitch case that
  *    depends on it. pause-automation skips everything from automation, kill-switch changes included.
- * 4. Dry-run skips external effects and marks staff posts (keeping their gate on a live dependency, and dropping
- *    a post that depends on a simulated record). Notes, report intake and staff moves on reports stay
+ * 4. Dry-run skips external effects and marks staff posts. A dependent gates on its dependency's execution key
+ *    (the dry-run key when that was rewritten); a report queue post or edit over a simulated record is dropped. Notes, report intake and staff moves on reports stay
  *    live. Cases, escalations and intake mutes become a marked mod-log line, so no case or mute exists. A
  *    kill-switch change and its case are not rewritten.
  * 5. Duplicates are found on execution keys: a key already accepted in the batch, or isDone.
@@ -81,6 +81,8 @@ interface Accepted {
   readonly effect: Effect;
   /** True when dry-run turned the input into something else. */
   readonly rewritten: boolean;
+  /** A case, escalation or mute that dry-run turned into a mod-log line instead of writing it. */
+  readonly simulatedRecord: boolean;
   /** A kill-switch change, or the killswitch case of one: passes dry-run unchanged. */
   readonly killSwitchChange: boolean;
   /** A moderator's resume to normal, or its case: the only effects that pass full-stop. */
@@ -122,21 +124,24 @@ function decide(effect: Effect, opts: PlanOptions, state: BatchState): Accepted 
   // Dry-run
   let planned: Effect | undefined = effect;
   if (opts.mode.dryRun && !killSwitchChange) {
-    // A staff post about a simulated record (a queue edit after a simulated escalation) has nothing real to show:
-    // the record's own "[DRY RUN]" line describes it.
-    if (dependencyGates && dependency?.rewritten && effectClass(effect) === 'staff-post') return 'dry-run';
+    // A queue post or edit over a simulated record (an escalation that became a "[DRY RUN]" line) would show a
+    // state the report never reached: the record's own line describes it.
+    if (dependencyGates && dependency?.simulatedRecord && (effect.kind === 'postReportQueueItem' || effect.kind === 'updateReportQueueItem')) {
+      return 'dry-run';
+    }
     planned = dryRunVersion(effect);
   }
   if (!planned) return 'dry-run';
   const rewritten = planned !== effect;
-  // Keep the gate when the dependency runs live (a marked queue post still waits for its submitReport). Drop it
-  // when the dependency was simulated or skipped by dry-run, or is a DM: there is no live outcome to wait for.
-  if (planned.dependsOn !== undefined && (!dependencyGates || !dependency || dependency.rewritten)) {
-    planned = withoutDependency(planned);
+  // Gate on the dependency as it actually runs: its own key when live, its dry-run key when rewritten, so linked
+  // previews appear together. Drop the gate when the dependency was skipped by dry-run or is a DM.
+  if (planned.dependsOn !== undefined) {
+    if (!dependencyGates || !dependency) planned = withoutDependency(planned);
+    else if (dependency.effect.idempotencyKey !== planned.dependsOn) planned = { ...planned, dependsOn: dependency.effect.idempotencyKey };
   }
 
   if (state.executionKeys.has(planned.idempotencyKey) || opts.isDone?.(planned.idempotencyKey)) return 'duplicate';
-  return { effect: planned, rewritten, killSwitchChange, resume };
+  return { effect: planned, rewritten, simulatedRecord: rewritten && effectClass(effect) === 'record', killSwitchChange, resume };
 }
 
 function withoutDependency(effect: Effect): Effect {

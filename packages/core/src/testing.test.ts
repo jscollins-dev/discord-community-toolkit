@@ -118,6 +118,24 @@ describe('memory store: report intake', () => {
     expect(await store.submitReport('s2-retry', report('r2'), policy)).toBeUndefined();
   });
 
+  it('reserves nothing when an attempt fails before it commits', async () => {
+    let failNext = true;
+    const store = createMemoryStore({
+      now: () => {
+        if (failNext) {
+          failNext = false;
+          throw new Error('clock unavailable');
+        }
+        return new Date('2026-01-01T00:00:00Z');
+      },
+    });
+    await expect(store.submitReport('s1', report('r1'), policy)).rejects.toThrow(/clock/);
+    expect(await store.submitReport('s1', report('r1'), policy)).toEqual({ result: 'created' });
+    failNext = true;
+    await expect(store.createCase('c1', newCase())).rejects.toThrow(/clock/);
+    expect(await store.createCase('c1', newCase())).toEqual({ caseNumber: 1 });
+  });
+
   it('applies a staff move only from the expected state', async () => {
     const store = createMemoryStore();
     await store.submitReport('s1', report('r1'), policy);

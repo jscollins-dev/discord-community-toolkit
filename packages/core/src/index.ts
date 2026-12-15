@@ -71,6 +71,7 @@ export {
   type ReadPort,
   type ClaimOutcome,
   type ClaimResult,
+  type UnfinishedClaim,
 } from './ports.js';
 export type {
   Handler,

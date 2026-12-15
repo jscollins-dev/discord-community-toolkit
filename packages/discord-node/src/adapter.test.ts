@@ -90,12 +90,48 @@ describe('executor', () => {
     calls.length = 0;
     const store = createMemoryStore();
     const flaky: Store = { ...store, completeEffect: async () => Promise.reject(new Error('database blip')) };
-    const result = await createExecutor({ discord: discord(), store: flaky, mode: normal }).execute([ban, banCase], 'manual');
+    const result = await createExecutor({ discord: discord(), store: flaky, mode: normal, completionRetryDelaysMs: [0, 0] }).execute([ban, banCase], 'manual');
     expect(result.outcomes.map((o) => [o.effect.kind, o.status])).toEqual([
       ['banMember', 'applied'],
       ['recordCase', 'applied'],
     ]);
     expect(store.cases()).toHaveLength(1);
+  });
+
+  it('retries recording a known success, so a later replay still sees it', async () => {
+    calls.length = 0;
+    const store = createMemoryStore();
+    let failures = 2;
+    const flaky: Store = {
+      ...store,
+      completeEffect: async (key, outcome) => (failures-- > 0 ? Promise.reject(new Error('database blip')) : store.completeEffect(key, outcome)),
+    };
+    await createExecutor({ discord: discord(), store: flaky, mode: normal, completionRetryDelaysMs: [0, 0] }).execute([ban], 'manual');
+    expect(store.claims().get('evt-2:ban')?.outcome).toBe('applied');
+    expect(await store.listUnfinishedClaims(new Date(Date.now() + 1000))).toEqual([]);
+  });
+
+  it('leaves an unrecordable success claimed for reconciliation, and never bans again', async () => {
+    calls.length = 0;
+    const store = createMemoryStore();
+    let outage = true;
+    const flaky: Store = {
+      ...store,
+      completeEffect: async (key, outcome) => (outage ? Promise.reject(new Error('outage')) : store.completeEffect(key, outcome)),
+      createCase: async (key, input) => (outage ? Promise.reject(new Error('outage')) : store.createCase(key, input)),
+    };
+    const executor = createExecutor({ discord: discord(), store: flaky, mode: normal, completionRetryDelaysMs: [0, 0] });
+    const first = await executor.execute([ban, banCase], 'manual');
+    expect(first.outcomes.map((o) => o.status)).toEqual(['applied', 'failed']);
+    outage = false;
+    const replay = await executor.execute([ban, banCase], 'manual');
+    expect(replay.outcomes.map((o) => [o.status, o.alreadyApplied])).toEqual([
+      ['duplicate', false],
+      ['skipped', undefined],
+    ]);
+    expect(calls).toEqual(['ban']);
+    const unfinished = await store.listUnfinishedClaims(new Date(Date.now() + 1000));
+    expect(unfinished.map((c) => [c.key, c.kind])).toEqual([['evt-2:ban', 'banMember']]);
   });
 
   it('records a lost case on replay without banning again', async () => {

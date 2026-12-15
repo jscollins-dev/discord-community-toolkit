@@ -260,6 +260,24 @@ describe('planEffects: dry-run gating', () => {
     expect(plan.run[1]).toMatchObject({ idempotencyKey: `${DRY_RUN_KEY_PREFIX}c1:queue`, dependsOn: 'c1' });
   });
 
+  it('shows linked staff posts together, the second gated on the first\'s dry-run key', () => {
+    const follow: Effect = { ...log, idempotencyKey: 'a1:follow', text: 'details', dependsOn: 'a1:log' };
+    const plan = planEffects([log, follow], opts(mode('normal', true)));
+    expect(plan.run.map((e) => [e.idempotencyKey, e.dependsOn])).toEqual([
+      [`${DRY_RUN_KEY_PREFIX}a1:log`, undefined],
+      [`${DRY_RUN_KEY_PREFIX}a1:follow`, `${DRY_RUN_KEY_PREFIX}a1:log`],
+    ]);
+  });
+
+  it('shows a mod-log post that depends on a simulated case, gated on the case\'s line', () => {
+    const follow: Effect = { ...log, idempotencyKey: 'i1:follow', dependsOn: 'i1:case' };
+    const plan = planEffects([timeout, kase, follow], opts(mode('normal', true)));
+    expect(plan.run.map((e) => [e.idempotencyKey, e.dependsOn])).toEqual([
+      [`${DRY_RUN_KEY_PREFIX}i1:case`, undefined],
+      [`${DRY_RUN_KEY_PREFIX}i1:follow`, `${DRY_RUN_KEY_PREFIX}i1:case`],
+    ]);
+  });
+
   it('drops a queue edit whose escalation was simulated', () => {
     const edit: Effect = { ...queueItem, kind: 'updateReportQueueItem', idempotencyKey: 'e1:queue', dependsOn: 'e1' };
     const plan = planEffects([escalate, edit], opts(mode('normal', true)));
