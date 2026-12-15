@@ -18,9 +18,11 @@ import {
 
 // ---------------------------------------------------------------------------------------------------------------
 // A stand-in for the executor: plans with the core planner, skips an effect whose dependency did not apply, and
-// applies records through the memory store's claim-based writes. External effects and posts are only claimed.
+// applies records through the memory store's claim-based writes. External effects and posts are only claimed. As
+// in the real executor, a replayed key whose earlier run applied still satisfies its dependents.
 
-type Status = 'applied' | 'refused' | 'duplicate' | 'skipped';
+type Status = 'applied' | 'refused' | 'duplicate' | 'duplicate-applied' | 'skipped';
+const satisfies = (status: Status | undefined) => status === 'applied' || status === 'duplicate-applied';
 const NORMAL: ExecutionMode = { killSwitch: 'normal', dryRun: false };
 
 async function execute(store: MemoryStore, effects: readonly Effect[], mode: ExecutionMode = NORMAL, origin: Origin = 'manual') {
@@ -28,7 +30,7 @@ async function execute(store: MemoryStore, effects: readonly Effect[], mode: Exe
   const status = new Map<string, Status>();
   const details = new Map<string, unknown>();
   for (const effect of plan.run) {
-    if (effect.dependsOn !== undefined && status.get(effect.dependsOn) !== 'applied') {
+    if (effect.dependsOn !== undefined && !satisfies(status.get(effect.dependsOn))) {
       status.set(effect.idempotencyKey, 'skipped');
       continue;
     }
@@ -50,8 +52,10 @@ async function apply(store: MemoryStore, e: Effect): Promise<[Status, unknown?]>
     }
     case 'addCaseNote':
       return done(await store.addCaseNote(key, { guildId: e.guildId, caseNumber: e.caseNumber, authorId: e.authorId, text: e.reason }));
-    case 'setKillSwitch':
-      return done(await store.setKillSwitch(key, { guildId: e.guildId, state: e.state, actorId: e.actorId }));
+    case 'setKillSwitch': {
+      const r = await store.setKillSwitch(key, { guildId: e.guildId, from: e.from, state: e.state, configured: e.configured, actorId: e.actorId });
+      return r ? [r.result === 'applied' ? 'applied' : 'refused', r] : ['duplicate'];
+    }
     case 'submitReport': {
       const r = await store.submitReport(key, { ...e.report, reason: e.reason }, e.policy);
       return r ? [r.result === 'created' ? 'applied' : 'refused', r] : ['duplicate'];
@@ -66,8 +70,12 @@ async function apply(store: MemoryStore, e: Effect): Promise<[Status, unknown?]>
     }
     case 'muteReportIntake':
       return done(await store.setReportIntakeMuted(key, { guildId: e.guildId, userId: e.userId, muted: e.muted, actorId: e.actorId, reason: e.reason }));
-    default:
-      return done(await store.claimEffect(key, e.kind));
+    default: {
+      const claim = await store.claimEffect(key, e.kind);
+      if (!claim.claimed) return [claim.outcome === 'applied' ? 'duplicate-applied' : 'duplicate'];
+      await store.completeEffect(key, 'applied');
+      return ['applied'];
+    }
   }
 }
 
@@ -277,8 +285,82 @@ describe('staff actions', () => {
     const w = world();
     const mute = await w.command(reportCommand('m1', { user: ids.reporter, reason: 'x' }, { commandName: 'report-intake', subcommand: 'mute', actor: { ...memberActor(ids.moderator), roleIds: [ids.moderatorRole] } }));
     const { plan } = await execute(w.store, mute.effects, { killSwitch: 'normal', dryRun: true });
-    expect(plan.run.every((e) => e.kind === 'sendModLog' && e.text.startsWith('[DRY RUN]'))).toBe(true);
+    expect(plan.run).toHaveLength(1);
+    expect(plan.run[0]).toMatchObject({ kind: 'sendModLog', text: expect.stringMatching(/^\[DRY RUN\] Report intake muted/) });
     expect(await w.store.isReportIntakeMuted(ids.guild, ids.reporter)).toBe(false);
+    const dryReply = await w.command(
+      reportCommand('m2', { user: ids.reporter, reason: 'x' }, { commandName: 'report-intake', subcommand: 'mute', actor: { ...memberActor(ids.moderator), roleIds: [ids.moderatorRole] } }),
+      { ...config, safety: { dryRun: true } },
+    );
+    expect(dryReply.reply?.content).toBe(`Dry run: reports from <@${ids.reporter}> would be refused.`);
+  });
+
+  it('a mute posts one mod-log line: its note case', async () => {
+    const w = world();
+    const mute = await w.command(reportCommand('m1', { user: ids.reporter, reason: 'x' }, { commandName: 'report-intake', subcommand: 'mute', actor: { ...memberActor(ids.moderator), roleIds: [ids.moderatorRole] } }));
+    const [intake, note] = mute.effects;
+    expect(intake).not.toHaveProperty('modLog');
+    expect(note).toMatchObject({ kind: 'recordCase', dependsOn: 'm1:intake', modLog: { channelId: ids.modLog } });
+  });
+});
+
+describe('dry-run never leaves an actionable second card', () => {
+  const DRY: ExecutionMode = { killSwitch: 'normal', dryRun: true };
+  const cards = (applied: readonly Effect[]) => applied.filter((e) => e.kind === 'postReportQueueItem' || e.kind === 'updateReportQueueItem');
+
+  it('a new report posts one marked card', async () => {
+    const w = world();
+    const { applied } = await execute(w.store, (await w.command(report('report-1'))).effects, DRY);
+    expect(cards(applied)).toMatchObject([{ kind: 'postReportQueueItem', text: expect.stringMatching(/^\[DRY RUN\]/) }]);
+  });
+
+  it('folded: the duplicate posts no card', async () => {
+    const w = world();
+    await execute(w.store, (await w.command(report('report-1'))).effects, DRY);
+    const dup = await w.command(report('report-2', { actor: memberActor(ids.reporter2), createdAt: at(120) }));
+    const { details, applied } = await execute(w.store, dup.effects, DRY);
+    expect(details.get('report-2:report')).toEqual({ result: 'folded', into: 'report-1' });
+    expect(cards(applied)).toEqual([]);
+  });
+
+  it('muted (decided by the store): no card', async () => {
+    const w = world();
+    const filedLate = await w.command(report('report-1'));
+    await w.store.setReportIntakeMuted('seed', { guildId: ids.guild, userId: ids.reporter, muted: true, actorId: ids.moderator, reason: 'x' });
+    const { details, applied } = await execute(w.store, filedLate.effects, DRY);
+    expect(details.get('report-1:report')).toEqual({ result: 'muted' });
+    expect(cards(applied)).toEqual([]);
+  });
+
+  it('cooldown (decided by the store): no card', async () => {
+    const w = world();
+    const a = await w.command(report('report-1'));
+    const b = await w.command(report('report-2', {}, { user: '100000000000000201' }));
+    await execute(w.store, a.effects, DRY);
+    const { details, applied } = await execute(w.store, b.effects, DRY);
+    expect(details.get('report-2:report')).toEqual({ result: 'cooldown' });
+    expect(cards(applied)).toEqual([]);
+  });
+
+  it('a staff move that lost a race leaves the card alone', async () => {
+    const w = world();
+    await execute(w.store, (await w.command(report('report-1'))).effects, DRY);
+    const a = await w.component(component('a', button(COMPONENT_IDS.resolveModal), { [REASON_FIELD]: 'done' }));
+    const b = await w.component(component('b', button(COMPONENT_IDS.dismissModal), { [REASON_FIELD]: 'nothing' }));
+    expect(cards((await execute(w.store, a.effects, DRY)).applied)).toHaveLength(1);
+    const lost = await execute(w.store, b.effects, DRY);
+    expect(lost.details.get('b:transition')).toEqual({ result: 'conflict', status: 'resolved' });
+    expect(cards(lost.applied)).toEqual([]);
+  });
+});
+
+describe('replies', () => {
+  it('never claim a mod-log post, and say "would" in dry-run', async () => {
+    const w = await filed();
+    const live = await w.component(component('e', button(COMPONENT_IDS.escalateModal), { [REASON_FIELD]: 'x' }));
+    expect(live.reply?.content).toBe('Escalated to a case.');
+    const dry = await w.component(component('e2', button(COMPONENT_IDS.escalateModal), { [REASON_FIELD]: 'x' }), { ...config, safety: { dryRun: true } });
+    expect(dry.reply?.content).toBe('Dry run: this report would be escalated to a case.');
   });
 });
 

@@ -143,7 +143,8 @@ const reportIntake: CommandHandler<ReportsConfig> = (event, ctx) => {
   const summary = `${verb} for ${user(userId)} · by <@${event.actor.userId}> · Reason: ${quiet(reason)}`;
   const muteKey = `${event.interactionId}:intake`;
   const effects: Effect[] = [
-    { kind: 'muteReportIntake', idempotencyKey: muteKey, reason, guildId: event.guildId, userId, muted, actorId: event.actor.userId, modLog: { channelId: ctx.config.channels.modLog, summary } },
+    // No line of its own: the note case below is the one mod-log entry (and the one dry-run preview).
+    { kind: 'muteReportIntake', idempotencyKey: muteKey, reason, guildId: event.guildId, userId, muted, actorId: event.actor.userId },
     // The case note the spec asks for, recorded only if the mute was.
     {
       kind: 'recordCase',
@@ -164,7 +165,10 @@ const reportIntake: CommandHandler<ReportsConfig> = (event, ctx) => {
       modLog: { channelId: ctx.config.channels.modLog, summary },
     },
   ];
-  return answer(`${verb} for <@${userId}>.`, effects);
+  const reply = ctx.config.safety?.dryRun
+    ? `Dry run: reports from <@${userId}> would be ${muted ? 'refused' : 'accepted again'}.`
+    : `${verb} for <@${userId}>.`;
+  return answer(reply, effects);
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -241,7 +245,6 @@ function escalate(event: ComponentInvoked, ctx: InteractionContext<ReportsConfig
       reportId: report.reportId,
       from: LIVE,
       case: {
-        guildId: event.guildId,
         type: 'report-escalation',
         targetUserId: report.reportedUserId,
         actorId: event.actor.userId,
@@ -258,5 +261,5 @@ function escalate(event: ComponentInvoked, ctx: InteractionContext<ReportsConfig
   if (!ctx.config.safety?.dryRun) {
     effects.push(queueUpdate(keyOf(event, 'queue'), ctx, { ...report, status: 'escalated', resolutionReason: reason }, reason, key));
   }
-  return answer(ctx.config.safety?.dryRun ? 'Dry run: the escalation was posted to the mod-log; no case was opened.' : 'Escalated. The case is in the mod-log.', effects);
+  return answer(ctx.config.safety?.dryRun ? 'Dry run: this report would be escalated to a case.' : 'Escalated to a case.', effects);
 }
