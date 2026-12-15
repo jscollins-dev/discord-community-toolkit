@@ -1,5 +1,5 @@
 import { effectClass, type Effect, type ModLogLine } from './effects.js';
-import type { DmStatus, KillSwitchState, ReportIntakeResult, TransitionResult } from './records.js';
+import type { DmStatus, KillSwitchResult, KillSwitchState, ReportIntakeResult, TransitionResult } from './records.js';
 
 export { KILL_SWITCH_STATES, type KillSwitchState } from './records.js';
 
@@ -49,7 +49,8 @@ export const DRY_RUN_KEY_PREFIX = 'dry-run:';
  * 2. An effect whose dependsOn was skipped (other than by dry-run) is skipped. A notifyUser gates nothing.
  * 3. full-stop skips everything except a moderator's setKillSwitch to normal and the killswitch case that
  *    depends on it. pause-automation skips everything from automation, kill-switch changes included.
- * 4. Dry-run skips external effects and marks staff posts. Notes, report intake and staff moves on reports stay
+ * 4. Dry-run skips external effects and marks staff posts (keeping their gate on a live dependency, and dropping
+ *    a post that depends on a simulated record). Notes, report intake and staff moves on reports stay
  *    live. Cases, escalations and intake mutes become a marked mod-log line, so no case or mute exists. A
  *    kill-switch change and its case are not rewritten.
  * 5. Duplicates are found on execution keys: a key already accepted in the batch, or isDone.
@@ -120,11 +121,17 @@ function decide(effect: Effect, opts: PlanOptions, state: BatchState): Accepted 
 
   // Dry-run
   let planned: Effect | undefined = effect;
-  if (opts.mode.dryRun && !killSwitchChange) planned = dryRunVersion(effect);
+  if (opts.mode.dryRun && !killSwitchChange) {
+    // A staff post about a simulated record (a queue edit after a simulated escalation) has nothing real to show:
+    // the record's own "[DRY RUN]" line describes it.
+    if (dependencyGates && dependency?.rewritten && effectClass(effect) === 'staff-post') return 'dry-run';
+    planned = dryRunVersion(effect);
+  }
   if (!planned) return 'dry-run';
   const rewritten = planned !== effect;
-  // A dependency that was rewritten or skipped by dry-run has no live outcome to wait for.
-  if (planned.dependsOn !== undefined && (rewritten || !dependencyGates || !dependency || dependency.rewritten)) {
+  // Keep the gate when the dependency runs live (a marked queue post still waits for its submitReport). Drop it
+  // when the dependency was simulated or skipped by dry-run, or is a DM: there is no live outcome to wait for.
+  if (planned.dependsOn !== undefined && (!dependencyGates || !dependency || dependency.rewritten)) {
     planned = withoutDependency(planned);
   }
 
@@ -153,12 +160,14 @@ function dryRunVersion(effect: Effect): Effect | undefined {
     case 'sendModLog':
     case 'postReportQueueItem':
     case 'updateReportQueueItem':
-      return withoutDependency({ ...effect, idempotencyKey: key, text: `${DRY_RUN_MARKER} ${effect.text}` });
+      return { ...effect, idempotencyKey: key, text: `${DRY_RUN_MARKER} ${effect.text}` };
     case 'recordCase':
       return line(effect.case.guildId, effect.modLog);
     case 'escalateReport':
-    case 'muteReportIntake':
       return line(effect.guildId, effect.modLog);
+    case 'muteReportIntake':
+      // Without its own line (its note case reports it), a simulated mute shows nothing; the case's line does.
+      return effect.modLog ? line(effect.guildId, effect.modLog) : undefined;
     case 'addCaseNote':
     case 'submitReport':
     case 'transitionReport':
@@ -173,7 +182,7 @@ function dryRunVersion(effect: Effect): Effect | undefined {
 export type EffectStatus =
   /** Applied. Effects that depend on it may run. */
   | 'applied'
-  /** The store declined it (report cooldown, mute, fold, or a staff move that lost a race). Dependents skip. */
+  /** The store declined it (report cooldown, mute, fold, a staff move or kill-switch change that lost a race). Dependents skip. */
   | 'refused'
   | 'failed'
   /** Skipped by the planner, or by the executor because its dependency was not applied. */
@@ -184,7 +193,8 @@ export type EffectStatus =
 export type OutcomeDetail =
   | { readonly caseNumber: number; readonly dm?: DmStatus }
   | ReportIntakeResult
-  | TransitionResult;
+  | TransitionResult
+  | KillSwitchResult;
 
 export interface EffectOutcome {
   /** The effect as executed (after any dry-run rewrite), or as given when skipped. */
@@ -192,5 +202,14 @@ export interface EffectOutcome {
   readonly status: EffectStatus;
   readonly why?: SkipReason;
   readonly detail?: OutcomeDetail;
+  /**
+   * For status 'duplicate': the earlier run of this key was applied. Effects that depend on it may run (their own
+   * keys stop them repeating), so a record lost after its action succeeded is written on replay.
+   */
+  readonly alreadyApplied?: boolean;
+  /**
+   * With status 'applied', a problem after the action itself succeeded (its completion record or its mod-log post
+   * failed). The action happened: dependents still run.
+   */
   readonly error?: unknown;
 }

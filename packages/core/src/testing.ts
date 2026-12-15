@@ -35,6 +35,8 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
   const notes: NewCaseNote[] = [];
   const reports: ReportRecord[] = [];
   const mutes = new Set<string>();
+  /** (guildId, reportId) of every submission, whatever its result: the intake identity. */
+  const intakes = new Set<string>();
   const killSwitch = new Map<Snowflake, KillSwitchState>();
 
   const pair = (a: string, b: string) => `${a}\u0000${b}`;
@@ -62,9 +64,10 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
     claims: () => new Map(claimed),
 
     async claimEffect(key, kind) {
-      if (claimed.has(key)) return false;
+      const previous = claimed.get(key);
+      if (previous) return { claimed: false, outcome: previous.outcome };
       claimed.set(key, { kind, outcome: 'claimed' });
-      return true;
+      return { claimed: true };
     },
     async completeEffect(key, outcome) {
       const claim = claimed.get(key);
@@ -92,7 +95,9 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
     },
 
     async submitReport(key, input, policy) {
-      if (claimed.has(key)) return undefined;
+      const identity = pair(input.guildId, input.reportId);
+      if (claimed.has(key) || intakes.has(identity)) return undefined;
+      intakes.add(identity);
       const at = now();
       const ms = at.getTime();
       if (mutes.has(pair(input.guildId, input.reporterId))) {
@@ -148,7 +153,7 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
         return conflict(input.guildId, input.reportId);
       }
       claimForRecord(key);
-      const caseNumber = insertCase(input.case);
+      const caseNumber = insertCase({ ...input.case, guildId: report.guildId });
       reports[index] = { ...report, status: 'escalated', caseNumber };
       return { result: 'applied', caseNumber };
     },
@@ -189,9 +194,11 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
       return killSwitch.get(guildId);
     },
     async setKillSwitch(key, input) {
-      if (!claimForRecord(key)) return false;
+      if (!claimForRecord(key)) return undefined;
+      const current = killSwitch.get(input.guildId) ?? input.configured;
+      if (current !== input.from) return { result: 'conflict', current };
       killSwitch.set(input.guildId, input.state);
-      return true;
+      return { result: 'applied' };
     },
   };
 }

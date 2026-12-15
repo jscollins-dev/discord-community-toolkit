@@ -35,9 +35,10 @@ describe('memory store: claims', () => {
   it('claims a key once, even under parallel calls', async () => {
     const store = createMemoryStore();
     const results = await Promise.all(Array.from({ length: 10 }, () => store.claimEffect('k', 'sendModLog')));
-    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(results.filter((r) => r.claimed)).toHaveLength(1);
+    expect(results.filter((r) => !r.claimed)).toHaveLength(9);
     await store.completeEffect('k', 'applied');
-    expect(store.claims().get('k')).toEqual({ kind: 'sendModLog', outcome: 'applied' });
+    expect(await store.claimEffect('k', 'sendModLog')).toEqual({ claimed: false, outcome: 'applied' });
   });
 
   it('shares one key space between claims and record writes, across guilds', async () => {
@@ -45,7 +46,7 @@ describe('memory store: claims', () => {
     const [a, b] = await Promise.all([store.createCase('k', newCase(g)), store.createCase('k', newCase(other))]);
     expect([a, b].filter(Boolean)).toHaveLength(1);
     expect(store.cases()).toHaveLength(1);
-    expect(await store.claimEffect('k', 'sendModLog')).toBe(false);
+    expect((await store.claimEffect('k', 'sendModLog')).claimed).toBe(false);
   });
 });
 
@@ -105,6 +106,18 @@ describe('memory store: report intake', () => {
     expect(await store.submitReport('s4', report('r4', second), policy)).toBeUndefined();
   });
 
+  it('accepts each report once, whatever key it arrives under', async () => {
+    const store = createMemoryStore();
+    expect(await store.submitReport('s1', report('r1'), policy)).toEqual({ result: 'created' });
+    expect(await store.submitReport('s1-retry', report('r1', '100000000000000401'), policy)).toBeUndefined();
+    expect(store.reports()).toHaveLength(1);
+    expect((await store.getReport(g, 'r1'))?.duplicateCount).toBe(0);
+
+    await store.setReportIntakeMuted('m', { guildId: g, userId: reporter, muted: true, actorId: mod, reason: 'spam' });
+    expect(await store.submitReport('s2', report('r2'), policy)).toEqual({ result: 'muted' });
+    expect(await store.submitReport('s2-retry', report('r2'), policy)).toBeUndefined();
+  });
+
   it('applies a staff move only from the expected state', async () => {
     const store = createMemoryStore();
     await store.submitReport('s1', report('r1'), policy);
@@ -117,11 +130,13 @@ describe('memory store: report intake', () => {
   it('escalates by opening the case and linking it in one step', async () => {
     const store = createMemoryStore();
     await store.submitReport('s1', report('r1'), policy);
-    const escalation = { guildId: g, reportId: 'r1', from: ['open', 'claimed'] as const, case: { ...newCase(), type: 'report-escalation' as const } };
+    const { guildId: _, ...fields } = newCase(other);
+    void _;
+    const escalation = { guildId: g, reportId: 'r1', from: ['open', 'claimed'] as const, case: { ...fields, type: 'report-escalation' as const } };
     expect(await store.escalateReport('e1', escalation)).toEqual({ result: 'applied', caseNumber: 1 });
     expect(await store.escalateReport('e2', escalation)).toEqual({ result: 'conflict', status: 'escalated' });
     expect(await store.getReport(g, 'r1')).toMatchObject({ status: 'escalated', caseNumber: 1 });
-    expect(store.cases()).toHaveLength(1);
+    expect(store.cases().map((c) => [c.guildId, c.caseNumber])).toEqual([[g, 1]]);
   });
 });
 
@@ -129,8 +144,19 @@ describe('kill switch', () => {
   it('uses the configured state until a moderator stores one', async () => {
     const store = createMemoryStore();
     expect(await killSwitchOf(store, g, 'full-stop')).toBe('full-stop');
-    await store.setKillSwitch('k1', { guildId: g, state: 'normal', actorId: mod });
+    await store.setKillSwitch('k1', { guildId: g, from: 'full-stop', state: 'normal', configured: 'full-stop', actorId: mod });
     expect(await killSwitchOf(store, g, 'full-stop')).toBe('normal');
+  });
+
+  it('lets only one of two racing changes from the same state land', async () => {
+    const store = createMemoryStore();
+    const change = { guildId: g, from: 'normal' as const, configured: 'normal' as const, actorId: mod };
+    const [stop, pause] = await Promise.all([
+      store.setKillSwitch('k1', { ...change, state: 'full-stop' }),
+      store.setKillSwitch('k2', { ...change, state: 'pause-automation' }),
+    ]);
+    expect([stop, pause]).toEqual([{ result: 'applied' }, { result: 'conflict', current: 'full-stop' }]);
+    expect(await store.getKillSwitch(g)).toBe('full-stop');
   });
 });
 

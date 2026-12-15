@@ -64,6 +64,9 @@ export interface NewCase extends CaseFields {
   readonly reason: string;
 }
 
+/** An escalation's case: its guild is always the report's guild, so it is not given separately. */
+export type EscalationCase = Omit<CaseFields, 'guildId'>;
+
 export interface CaseRecord extends NewCase {
   readonly caseNumber: number;
   readonly status: CaseStatus;
@@ -146,3 +149,15 @@ export interface ReportTransition {
 export type TransitionResult =
   | { readonly result: 'applied'; readonly caseNumber?: number }
   | { readonly result: 'conflict'; readonly status: ReportStatus | null };
+
+/** A kill-switch change, applied only if the current state (stored, else `configured`) is still `from`. */
+export interface KillSwitchChange {
+  readonly guildId: Snowflake;
+  readonly from: KillSwitchState;
+  readonly state: KillSwitchState;
+  readonly configured: KillSwitchState;
+  readonly actorId: Snowflake;
+}
+
+/** conflict: another change landed first; `current` is the state in force. */
+export type KillSwitchResult = { readonly result: 'applied' } | { readonly result: 'conflict'; readonly current: KillSwitchState };

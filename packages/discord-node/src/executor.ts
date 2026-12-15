@@ -35,7 +35,8 @@ export interface ExecutorDeps {
  * Claim before apply: an external effect or staff post claims its key first and is applied only by the caller that
  * claimed it, so a replay or a concurrent duplicate is never applied twice (at-most-once; a crash after the claim is
  * not retried). Record effects claim their key inside the store write itself. An effect whose dependsOn was not
- * applied is skipped.
+ * applied is skipped; a dependency applied by an earlier run of the same batch counts as applied, so a record lost
+ * after its action succeeded is written on replay without repeating the action.
  */
 export function createExecutor(deps: ExecutorDeps): Executor {
   return {
@@ -44,11 +45,12 @@ export function createExecutor(deps: ExecutorDeps): Executor {
       const plan = planEffects(effects, { mode, origin });
       const outcomes: EffectOutcome[] = plan.skipped.map(({ effect, why }) => ({ effect, status: 'skipped', why }));
       const statusOf = new Map<string, EffectStatus>();
+      /** Keys whose action happened, in this batch or an earlier run of it. */
+      const satisfied = new Set<string>();
 
       for (const effect of plan.run) {
-        const dependency = effect.dependsOn === undefined ? 'applied' : statusOf.get(effect.dependsOn);
         let outcome: EffectOutcome;
-        if (dependency !== 'applied') {
+        if (effect.dependsOn !== undefined && !satisfied.has(effect.dependsOn)) {
           outcome = { effect, status: 'skipped', why: 'dependency-skipped' };
         } else {
           try {
@@ -58,6 +60,7 @@ export function createExecutor(deps: ExecutorDeps): Executor {
           }
         }
         statusOf.set(effect.idempotencyKey, outcome.status);
+        if (outcome.status === 'applied' || outcome.alreadyApplied) satisfied.add(effect.idempotencyKey);
         outcomes.push(outcome);
       }
 
@@ -72,15 +75,23 @@ async function apply(effect: Effect, deps: ExecutorDeps, statusOf: ReadonlyMap<s
   const key = effect.idempotencyKey;
 
   if (effectClass(effect) === 'external' || effectClass(effect) === 'staff-post') {
-    if (!(await store.claimEffect(key, effect.kind))) return { effect, status: 'duplicate' };
+    const claim = await store.claimEffect(key, effect.kind);
+    if (!claim.claimed) return { effect, status: 'duplicate', alreadyApplied: claim.outcome === 'applied' };
+    // The Discord result decides the outcome; a failure to record completion afterwards does not change it.
+    let actionError: unknown;
+    let failed = false;
     try {
       await applyClaimed(effect, discord);
     } catch (error) {
-      await store.completeEffect(key, 'failed');
-      return { effect, status: 'failed', error };
+      failed = true;
+      actionError = error;
     }
-    await store.completeEffect(key, 'applied');
-    return { effect, status: 'applied' };
+    try {
+      await store.completeEffect(key, failed ? 'failed' : 'applied');
+    } catch (completionError) {
+      if (!failed) return { effect, status: 'applied', error: completionError };
+    }
+    return failed ? { effect, status: 'failed', error: actionError } : { effect, status: 'applied' };
   }
 
   switch (effect.kind) {
@@ -89,7 +100,8 @@ async function apply(effect: Effect, deps: ExecutorDeps, statusOf: ReadonlyMap<s
         effect.dmKey === undefined ? undefined : statusOf.get(effect.dmKey) === 'applied' ? 'sent' : statusOf.get(effect.dmKey) === 'failed' ? 'failed' : 'skipped';
       const metadata = dm === undefined ? effect.case.metadata : { ...effect.case.metadata, dm };
       const created = await store.createCase(key, { ...effect.case, metadata, reason: effect.reason });
-      if (!created) return { effect, status: 'duplicate' };
+      // Records claim their key in the same transaction as the write, so a claimed key means it was written.
+      if (!created) return { effect, status: 'duplicate', alreadyApplied: true };
       // The case is stored; a failed mod-log post is reported but does not undo it.
       const detail = { caseNumber: created.caseNumber, ...(dm === undefined ? {} : { dm }) };
       try {
@@ -100,8 +112,16 @@ async function apply(effect: Effect, deps: ExecutorDeps, statusOf: ReadonlyMap<s
       return { effect, status: 'applied', detail };
     }
     case 'setKillSwitch': {
-      const applied = await store.setKillSwitch(key, { guildId: effect.guildId, state: effect.state, actorId: effect.actorId });
-      return { effect, status: applied ? 'applied' : 'duplicate' };
+      const result = await store.setKillSwitch(key, {
+        guildId: effect.guildId,
+        from: effect.from,
+        state: effect.state,
+        configured: effect.configured,
+        actorId: effect.actorId,
+      });
+      // A replay cannot tell whether the earlier run applied or lost a race, so it satisfies nothing.
+      if (!result) return { effect, status: 'duplicate' };
+      return { effect, status: result.result === 'applied' ? 'applied' : 'refused', detail: result };
     }
     default:
       // Notes, reports and intake mutes land with the Phase 1 adapter work.

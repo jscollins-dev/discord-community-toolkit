@@ -1,6 +1,6 @@
 import { getTableConfig, type PgTable } from 'drizzle-orm/pg-core';
 import { describe, expect, it } from 'vitest';
-import { appliedEffects, caseNotes, caseTypeOf, killSwitch, killSwitchStateOf, modCases, reportIntakeMutes, reports, schemaEnums } from './schema.js';
+import { appliedEffects, reportIntakes, caseNotes, caseTypeOf, killSwitch, killSwitchStateOf, modCases, reportIntakeMutes, reports, schemaEnums } from './schema.js';
 
 const columns = (table: PgTable) => getTableConfig(table).columns;
 
@@ -73,6 +73,11 @@ describe('integrity', () => {
     ]);
     expect(checks(appliedEffects)).toEqual(['applied_effects_outcome_valid']);
     expect(checks(caseNotes)).toEqual(['case_notes_text_present']);
+  });
+
+  it('keys report intake by guild and report, whatever the result', () => {
+    expect(getTableConfig(reportIntakes).primaryKeys[0]?.columns.map((c) => c.name)).toEqual(['guild_id', 'report_id']);
+    expect(checks(reportIntakes)).toEqual(['report_intakes_result_valid']);
   });
 
   it('reads v0.1.0 effect rows as applied', () => {

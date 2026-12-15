@@ -32,6 +32,9 @@ export {
   type CaseMetadata,
   type CaseFields,
   type NewCase,
+  type EscalationCase,
+  type KillSwitchChange,
+  type KillSwitchResult,
   type CaseRecord,
   type NewCaseNote,
   type ReportStatus,
@@ -67,6 +70,7 @@ export {
   type Store,
   type ReadPort,
   type ClaimOutcome,
+  type ClaimResult,
 } from './ports.js';
 export type {
   Handler,

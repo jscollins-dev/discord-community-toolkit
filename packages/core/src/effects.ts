@@ -1,6 +1,6 @@
 import type { MessageButton } from './commands.js';
 import type { Snowflake } from './events.js';
-import type { CaseFields, KillSwitchState, ReportFields, ReportIntakePolicy, ReportStatus, ReportTransition } from './records.js';
+import type { CaseFields, EscalationCase, KillSwitchState, ReportFields, ReportIntakePolicy, ReportStatus, ReportTransition } from './records.js';
 
 interface EffectBase {
   /** Same key = same action. The executor claims each key once and never applies it again. */
@@ -70,11 +70,16 @@ export type Effect =
         dmKey?: string;
       }
     >
-  /** Opens a case and marks the report escalated with its number, in one step, if the report is still in `from`. */
-  | E<'escalateReport', { guildId: Snowflake; reportId: string; from: readonly ReportStatus[]; case: CaseFields; modLog: ModLogLine }>
-  | E<'muteReportIntake', { guildId: Snowflake; userId: Snowflake; muted: boolean; actorId: Snowflake; modLog: ModLogLine }>
+  /** Opens a case in the report's guild and marks the report escalated with its number, in one step, if it is still in `from`. */
+  | E<'escalateReport', { guildId: Snowflake; reportId: string; from: readonly ReportStatus[]; case: EscalationCase; modLog: ModLogLine }>
+  /** modLog is optional: leave it out when a note case on the mute posts the line. */
+  | E<'muteReportIntake', { guildId: Snowflake; userId: Snowflake; muted: boolean; actorId: Snowflake; modLog?: ModLogLine }>
   // control
-  | E<'setKillSwitch', { guildId: Snowflake; state: KillSwitchState; actorId: Snowflake }>;
+  /**
+   * Applied only if the guild's kill switch is still `from` when the store writes it (the stored state, or
+   * `configured` when none is stored); otherwise refused, and its case (which depends on it) is skipped.
+   */
+  | E<'setKillSwitch', { guildId: Snowflake; from: KillSwitchState; state: KillSwitchState; configured: KillSwitchState; actorId: Snowflake }>;
 
 export type EffectKind = Effect['kind'];
 export type EffectOf<K extends EffectKind> = Extract<Effect, { kind: K }>;

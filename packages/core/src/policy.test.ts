@@ -77,7 +77,9 @@ const setKillSwitch = (state: EffectOf<'setKillSwitch'>['state'], key = 'k1'): E
   idempotencyKey: `${key}:set`,
   reason: 'reviewed',
   guildId: g,
+  from: state === 'normal' ? 'full-stop' : 'normal',
   state,
+  configured: 'normal',
   actorId: mod,
 });
 const killSwitchCase = (key = 'k1'): EffectOf<'recordCase'> => ({
@@ -243,5 +245,43 @@ describe('planEffects: idempotency', () => {
     const plan = planEffects([log, { ...log, idempotencyKey: `${DRY_RUN_KEY_PREFIX}a1:log` }], opts(mode('normal', true)));
     expect(plan.run).toHaveLength(1);
     expect(plan.skipped[0]?.why).toBe('invalid-key');
+  });
+});
+
+describe('planEffects: dry-run gating', () => {
+  it('keeps a marked queue post gated on its live submitReport', () => {
+    const plan = planEffects([report, queueItem], opts(mode('normal', true)));
+    expect(plan.run[1]).toMatchObject({ kind: 'postReportQueueItem', idempotencyKey: `${DRY_RUN_KEY_PREFIX}r1:queue`, dependsOn: 'r1:report' });
+  });
+
+  it('keeps a marked queue edit gated on its live claim', () => {
+    const edit: Effect = { ...queueItem, kind: 'updateReportQueueItem', idempotencyKey: 'c1:queue', dependsOn: 'c1' };
+    const plan = planEffects([claim, edit], opts(mode('normal', true)));
+    expect(plan.run[1]).toMatchObject({ idempotencyKey: `${DRY_RUN_KEY_PREFIX}c1:queue`, dependsOn: 'c1' });
+  });
+
+  it('drops a queue edit whose escalation was simulated', () => {
+    const edit: Effect = { ...queueItem, kind: 'updateReportQueueItem', idempotencyKey: 'e1:queue', dependsOn: 'e1' };
+    const plan = planEffects([escalate, edit], opts(mode('normal', true)));
+    expect(plan.run.map((e) => e.idempotencyKey)).toEqual([`${DRY_RUN_KEY_PREFIX}e1`]);
+    expect(whys(plan)).toEqual([['e1:queue', 'dry-run']]);
+  });
+
+  it('shows one line for a mute without its own line and its note case', () => {
+    const { modLog: _, ...quiet } = mute as EffectOf<'muteReportIntake'>;
+    void _;
+    const noteCase: Effect = {
+      kind: 'recordCase',
+      idempotencyKey: 'm1:case',
+      reason: 'report spam',
+      dependsOn: 'm1',
+      case: caseFields('note'),
+      modLog: { channelId: modLog, summary: 'Report intake muted for <@200>' },
+    };
+    const dry = planEffects([quiet as Effect, noteCase], opts(mode('normal', true)));
+    expect(dry.run).toHaveLength(1);
+    expect(dry.run[0]).toMatchObject({ kind: 'sendModLog', idempotencyKey: `${DRY_RUN_KEY_PREFIX}m1:case` });
+    const live = planEffects([quiet as Effect, noteCase], opts(mode('normal')));
+    expect(live.run).toEqual([quiet, noteCase]);
   });
 });

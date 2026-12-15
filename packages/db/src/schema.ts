@@ -37,6 +37,7 @@ const CASE_STATUSES = ['open', 'closed'] as const;
 const REPORT_STATUSES = ['open', 'claimed', 'resolved', 'dismissed', 'escalated'] as const;
 const KILL_SWITCH_STATES = ['normal', 'pause-automation', 'full-stop'] as const;
 const CLAIM_OUTCOMES = ['claimed', 'applied', 'failed'] as const;
+const INTAKE_RESULTS = ['created', 'folded', 'cooldown', 'muted'] as const;
 
 /** `column IN ('a', 'b')` with the values inlined: DDL takes no bind parameters. The lists are constants above. */
 function oneOf(column: AnyPgColumn, values: readonly string[]): SQL {
@@ -144,7 +145,7 @@ export const reports = pgTable(
     /** Set on a report that was folded into an earlier one; it gets no queue item but counts for cooldowns. */
     duplicateOf: text('duplicate_of'),
     queueMessageId: text('queue_message_id'),
-    /** The case an escalation opened. */
+    /** The case an escalation opened, always in this report's guild (the store takes the case's guild from the report). */
     caseNumber: integer('case_number'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -162,6 +163,22 @@ export const reports = pgTable(
     check('reports_escalated_has_case', sql`${t.status} <> 'escalated' or ${t.caseNumber} is not null`),
     check('reports_closed_has_reason', sql`${t.status} not in ('resolved', 'dismissed') or ${t.resolutionReason} is not null`),
   ],
+);
+
+/**
+ * Every report submission's identity, whatever the intake decided (created, folded, cooldown, muted), inserted in
+ * the same transaction as the decision. A second submission of the same /report interaction, under any effect key,
+ * hits this primary key and writes nothing.
+ */
+export const reportIntakes = pgTable(
+  'report_intakes',
+  {
+    guildId: text('guild_id').notNull(),
+    reportId: text('report_id').notNull(),
+    result: text('result', { enum: INTAKE_RESULTS }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.guildId, t.reportId] }), check('report_intakes_result_valid', oneOf(t.result, INTAKE_RESULTS))],
 );
 
 /** Members whose reports staff have muted. */
@@ -200,6 +217,9 @@ export const appliedEffects = pgTable(
 /**
  * The column is plain text with no CHECK: v0.1.0 writes 'off' (its name for normal), so a rollback must still be
  * able to write it. Readers map values with killSwitchStateOf(). No row means "use the configured starting state".
+ * Changes are conditional (Store.setKillSwitch): in the transaction that claims the key, take
+ * pg_advisory_xact_lock(hashtext('kill_switch:' || guild_id)) (there may be no row to lock yet), read the state in
+ * force, and write only if it still equals the change's `from`.
  */
 export const killSwitch = pgTable('kill_switch', {
   guildId: text('guild_id').primaryKey(),
@@ -214,4 +234,4 @@ export function killSwitchStateOf(stored: string): (typeof KILL_SWITCH_STATES)[n
   return (KILL_SWITCH_STATES as readonly string[]).includes(stored) ? (stored as (typeof KILL_SWITCH_STATES)[number]) : 'full-stop';
 }
 
-export const schemaEnums = { CASE_TYPES, CASE_STATUSES, REPORT_STATUSES, KILL_SWITCH_STATES, CLAIM_OUTCOMES } as const;
+export const schemaEnums = { CASE_TYPES, CASE_STATUSES, REPORT_STATUSES, KILL_SWITCH_STATES, CLAIM_OUTCOMES, INTAKE_RESULTS } as const;

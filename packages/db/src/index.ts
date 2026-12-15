@@ -2,6 +2,7 @@ export {
   modCases,
   caseNotes,
   reports,
+  reportIntakes,
   reportIntakeMutes,
   appliedEffects,
   killSwitch,

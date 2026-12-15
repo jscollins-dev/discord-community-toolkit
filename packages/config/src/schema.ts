@@ -31,6 +31,8 @@ export const toolkitConfigSchema = z.strictObject({
             windowSeconds: seconds.default(60),
             /** Slowmode to suggest on a burst. 0 = do not suggest. Still an external effect: dry-run and pause apply. */
             slowmodeSeconds: z.int().min(0).max(21_600).default(0),
+            /** Channels the slowmode suggestion names. A join has no channel of its own. Empty = no suggestion. */
+            slowmodeChannelIds: z.array(snowflake).default([]),
           })
           .prefault({}),
         /** One member posting many messages across several channels in a short window. Metadata only. */
@@ -42,7 +44,13 @@ export const toolkitConfigSchema = z.strictObject({
           })
           .prefault({}),
         /** Mentions in one message, from the event's mention count. No message text is read. */
-        massMention: z.strictObject({ mentions: count.default(10) }).prefault({}),
+        massMention: z
+          .strictObject({
+            mentions: count.default(10),
+            /** At most one alert per member in this window. */
+            windowSeconds: seconds.default(60),
+          })
+          .prefault({}),
       })
       .prefault({}),
     moderation: z

@@ -20,9 +20,9 @@ describe('defineConfig', () => {
 
   it('fills Phase 1 thresholds and flags with defaults', () => {
     const config = defineConfig(minimal);
-    expect(config.modules.automod.joinBurst).toEqual({ joins: 10, windowSeconds: 60, slowmodeSeconds: 0 });
+    expect(config.modules.automod.joinBurst).toEqual({ joins: 10, windowSeconds: 60, slowmodeSeconds: 0, slowmodeChannelIds: [] });
     expect(config.modules.automod.rapidPosting).toEqual({ messages: 8, distinctChannels: 3, windowSeconds: 30 });
-    expect(config.modules.automod.massMention).toEqual({ mentions: 10 });
+    expect(config.modules.automod.massMention).toEqual({ mentions: 10, windowSeconds: 60 });
     expect(config.modules.moderation).toEqual({ enabled: true, dm: true, channelControls: false });
     expect(config.modules.reports).toEqual({ enabled: true, cooldownSeconds: 300, duplicateWindowSeconds: 3_600 });
   });
@@ -30,6 +30,7 @@ describe('defineConfig', () => {
   it('rejects the old kill switch value and non-positive thresholds', () => {
     expect(() => defineConfig({ ...minimal, safety: { killSwitch: 'off' as never } })).toThrow();
     expect(() => defineConfig({ ...minimal, modules: { automod: { massMention: { mentions: 0 } } } })).toThrow();
+    expect(() => defineConfig({ ...minimal, modules: { automod: { joinBurst: { slowmodeChannelIds: ['general'] } } } })).toThrow(/Discord ID/);
   });
 
   it('rejects IDs that are not snowflakes', () => {

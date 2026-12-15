@@ -12,6 +12,7 @@ your own privacy policy; this file describes what the toolkit stores so you can 
 | Kill-switch state: guild, state, who changed it, when | Audit of emergency actions | Latest state only |
 | Case notes: moderator ID and the moderator's own words | Context for a case | As cases above |
 | Member reports: reporter ID, reported user ID, message link, reporter's own words, queue status, who claimed it, the resolution reason | Moderator queue, report cooldowns and duplicate collapse | Until resolved, then as cases above |
+| Report intake decisions: guild, report (interaction) ID, the result (created, folded, cooldown, muted), time | Stops one report being filed twice | As reports above |
 | Report intake mutes: guild, user ID, the moderator's reason, who set it, when | Stops report abuse | While the mute applies |
 
 ## Not stored

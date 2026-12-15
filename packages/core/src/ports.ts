@@ -2,6 +2,9 @@ import type { EffectKind } from './effects.js';
 import type { Snowflake } from './events.js';
 import type {
   CaseRecord,
+  EscalationCase,
+  KillSwitchChange,
+  KillSwitchResult,
   KillSwitchState,
   NewCase,
   NewCaseNote,
@@ -36,6 +39,14 @@ export interface DiscordPort {
 export type ClaimOutcome = 'applied' | 'failed';
 
 /**
+ * claimed: this call owns the key and must apply the effect, then complete it.
+ * Otherwise the key was claimed before, and `outcome` says how that went ('claimed' = never completed). A replay
+ * never applies the effect again, but a previous 'applied' still satisfies effects that depend on it, so a case
+ * lost after its ban succeeded is recorded on replay.
+ */
+export type ClaimResult = { readonly claimed: true } | { readonly claimed: false; readonly outcome: ClaimOutcome | 'claimed' };
+
+/**
  * Persistence the toolkit needs. Implemented by the app (Postgres via Drizzle in production).
  *
  * Idempotency keys are unique across the whole store, not per guild. Every write below takes the effect's key and
@@ -43,8 +54,8 @@ export type ClaimOutcome = 'applied' | 'failed';
  * External effects and staff posts use claimEffect before they are applied and completeEffect after.
  */
 export interface Store {
-  /** Claims a key atomically (insert if absent). True if this call claimed it; false if it was claimed before. */
-  claimEffect(key: string, kind: EffectKind): Promise<boolean>;
+  /** Claims a key atomically (insert if absent). */
+  claimEffect(key: string, kind: EffectKind): Promise<ClaimResult>;
   completeEffect(key: string, outcome: ClaimOutcome): Promise<void>;
 
   /**
@@ -61,18 +72,20 @@ export interface Store {
   /**
    * Files a report, rechecking intake inside the same transaction: muted, then the reporter's cooldown (duplicates
    * count), then an open or claimed report on the same member within the duplicate window (fold into it and add one
-   * to its count). undefined when the key was claimed before.
+   * to its count). The intake identity is (guildId, reportId), recorded in the same transaction whatever the result:
+   * a second submission of the same report under any key writes nothing. undefined when the key or the identity
+   * was claimed before.
    */
   submitReport(key: string, input: NewReport, policy: ReportIntakePolicy): Promise<ReportIntakeResult | undefined>;
   /** Claim, resolve or dismiss, only if the report is still in one of `from`. undefined when the key was claimed before. */
   transitionReport(key: string, input: ReportTransition): Promise<TransitionResult | undefined>;
   /**
-   * Opens the case and marks the report escalated with its number, together, only if the report is still in one of
-   * `from`. undefined when the key was claimed before.
+   * Opens the case in the report's guild and marks the report escalated with its number, together, only if the
+   * report is still in one of `from`. undefined when the key was claimed before.
    */
   escalateReport(
     key: string,
-    input: { guildId: Snowflake; reportId: string; from: readonly ReportStatus[]; case: NewCase },
+    input: { guildId: Snowflake; reportId: string; from: readonly ReportStatus[]; case: EscalationCase & { reason: string } },
   ): Promise<TransitionResult | undefined>;
   /** Executor bookkeeping once the queue item is posted. */
   setReportQueueMessage(guildId: Snowflake, reportId: string, messageId: Snowflake): Promise<void>;
@@ -90,8 +103,12 @@ export interface Store {
 
   /** undefined when nothing was stored for the guild: use the config's safety.killSwitch then (see killSwitchOf). */
   getKillSwitch(guildId: Snowflake): Promise<KillSwitchState | undefined>;
-  /** false when the key was claimed before. */
-  setKillSwitch(key: string, input: { guildId: Snowflake; state: KillSwitchState; actorId: Snowflake }): Promise<boolean>;
+  /**
+   * Writes the change only if the state in force (stored, else `configured`) is still `from`, checked in the same
+   * transaction as the claim and the write, so two racing changes cannot both land. undefined when the key was
+   * claimed before.
+   */
+  setKillSwitch(key: string, input: KillSwitchChange): Promise<KillSwitchResult | undefined>;
 }
 
 /** The kill switch in force: the stored state if a moderator ever set one, otherwise the configured starting state. */

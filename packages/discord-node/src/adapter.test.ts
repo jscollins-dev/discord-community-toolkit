@@ -1,4 +1,4 @@
-import { Permission, type DiscordPort, type Effect } from '@dctk/core';
+import { Permission, type DiscordPort, type Effect, type Store } from '@dctk/core';
 import { createMemoryStore } from '@dctk/core/testing';
 import { exampleConfig } from '@dctk/config/examples';
 import { GatewayIntentBits, PermissionFlagsBits } from 'discord.js';
@@ -84,6 +84,60 @@ describe('executor', () => {
     expect(result.outcomes[1]).toMatchObject({ status: 'applied', detail: { caseNumber: 1 } });
     expect(calls).toEqual(['ban', 'send:Case #1 · Ban <@200>: raid']);
     expect(store.cases()[0]?.reason).toBe('raid');
+  });
+
+  it('keeps the case when recording the ban\'s completion fails', async () => {
+    calls.length = 0;
+    const store = createMemoryStore();
+    const flaky: Store = { ...store, completeEffect: async () => Promise.reject(new Error('database blip')) };
+    const result = await createExecutor({ discord: discord(), store: flaky, mode: normal }).execute([ban, banCase], 'manual');
+    expect(result.outcomes.map((o) => [o.effect.kind, o.status])).toEqual([
+      ['banMember', 'applied'],
+      ['recordCase', 'applied'],
+    ]);
+    expect(store.cases()).toHaveLength(1);
+  });
+
+  it('records a lost case on replay without banning again', async () => {
+    calls.length = 0;
+    const store = createMemoryStore();
+    let failCase = true;
+    const flaky: Store = {
+      ...store,
+      createCase: async (key, input) => (failCase ? Promise.reject(new Error('database blip')) : store.createCase(key, input)),
+    };
+    const executor = createExecutor({ discord: discord(), store: flaky, mode: normal });
+    const first = await executor.execute([ban, banCase], 'manual');
+    expect(first.outcomes.map((o) => o.status)).toEqual(['applied', 'failed']);
+    failCase = false;
+    const replay = await executor.execute([ban, banCase], 'manual');
+    expect(replay.outcomes.map((o) => [o.status, o.alreadyApplied])).toEqual([
+      ['duplicate', true],
+      ['applied', undefined],
+    ]);
+    expect(calls).toEqual(['ban', 'send:Case #1 · Ban <@200>: raid']);
+  });
+
+  it('lets only one of two racing kill-switch changes land, and records no case for the loser', async () => {
+    calls.length = 0;
+    const store = createMemoryStore();
+    const executor = createExecutor({ discord: discord(), store, mode: normal });
+    const change = (key: string, state: 'full-stop' | 'pause-automation'): Effect[] => [
+      { kind: 'setKillSwitch', idempotencyKey: `${key}:set`, reason: 'incident', guildId: g, from: 'normal', state, configured: 'normal', actorId: '100000000000000300' },
+      {
+        kind: 'recordCase',
+        idempotencyKey: `${key}:case`,
+        reason: 'incident',
+        dependsOn: `${key}:set`,
+        case: { guildId: g, type: 'killswitch', targetUserId: null, actorId: '100000000000000300', ruleId: null, channelId: null, messageLink: null, expiresAt: null, metadata: {} },
+        modLog: { channelId: modLog, summary: `Kill switch: ${state}` },
+      },
+    ];
+    const [a, b] = await Promise.all([executor.execute(change('k1', 'full-stop'), 'manual'), executor.execute(change('k2', 'pause-automation'), 'manual')]);
+    expect(a.outcomes.map((o) => o.status)).toEqual(['applied', 'applied']);
+    expect(b.outcomes.map((o) => o.status)).toEqual(['refused', 'skipped']);
+    expect(await store.getKillSwitch(g)).toBe('full-stop');
+    expect(store.cases()).toHaveLength(1);
   });
 
   it('applies nothing from automation while paused', async () => {
