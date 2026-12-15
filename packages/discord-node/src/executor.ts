@@ -308,7 +308,9 @@ async function apply(effect: Effect, ctx: ApplyContext): Promise<EffectOutcome> 
     if (!claim.claimed) {
       // Only a DM known to have gone out updates its case on replay. A 'failed' claim may be a send Discord refused
       // or a DM stopped by the kill switch before Discord was called; the first run already recorded which
-      // ('failed' or 'skipped'), so a replay leaves it.
+      // ('failed' or 'skipped'), so a replay leaves it. Known limitation: a refused DM whose first case write also
+      // failed (setCaseDm, or the case itself when the DM went first) is left labelled 'skipped' on its case. Only
+      // the label is wrong; the DM is never resent.
       if (effect.kind === 'notifyUser' && claim.outcome === 'applied') ctx.dmResults.set(key, 'sent');
       return { effect, status: 'duplicate', alreadyApplied: claim.outcome === 'applied' };
     }
