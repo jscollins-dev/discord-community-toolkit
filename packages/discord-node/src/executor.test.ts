@@ -726,6 +726,63 @@ describe('executor: warn DM recorded on its case (round 2)', () => {
   });
 });
 
+describe('executor: DM stopped after its claim (round 3)', () => {
+  const warnCase: Effect = {
+    kind: 'recordCase',
+    idempotencyKey: k('warn-case'),
+    reason: 'spam',
+    dmKey: k('warn-dm'),
+    case: caseFields('warn'),
+    modLog: { channelId: MOD_LOG, summary: 'Warn' },
+  };
+  const warnDm: Effect = { kind: 'notifyUser', idempotencyKey: k('warn-dm'), reason: 'spam', dependsOn: k('warn-case'), guildId: G, userId: TARGET, text: 'Warning' };
+
+  it('records dm skipped, keeps it on replay, and never sends the DM after a resume', async () => {
+    const store = createMemoryStore();
+    let killSwitch: ExecutionMode['killSwitch'] = 'normal';
+    const flipping = wrapStore(store, {
+      async claimEffect(key, kind) {
+        const result = await store.claimEffect(key, kind);
+        if (kind === 'notifyUser') killSwitch = 'full-stop'; // set while the DM's claim was in flight
+        return result;
+      },
+    });
+    const { discord, calls } = fakeDiscord();
+    const executor = createExecutor({ reportQueue: renderer, discord, store: flipping, mode: async () => ({ killSwitch, dryRun: false }) });
+    const first = await executor.execute([warnCase, warnDm], 'manual');
+    expect(first.outcomes.map((o) => [o.effect.kind, o.status, o.why])).toEqual([
+      ['recordCase', 'applied', undefined],
+      ['notifyUser', 'skipped', 'full-stop'],
+    ]);
+    expect(store.cases()[0]?.metadata).toEqual({ dm: 'skipped' });
+
+    killSwitch = 'normal';
+    const replay = await executor.execute([warnCase, warnDm], 'manual');
+    expect(replay.outcomes.map((o) => [o.effect.kind, o.status, o.alreadyApplied])).toEqual([
+      ['recordCase', 'duplicate', true],
+      ['notifyUser', 'duplicate', false],
+    ]);
+    expect(calls.filter((c) => c.method === 'sendDirectMessage')).toEqual([]);
+    expect(store.cases()[0]?.metadata).toEqual({ dm: 'skipped' });
+  });
+
+  it('still records dm failed when Discord refused the DM', async () => {
+    const store = createMemoryStore();
+    const { discord } = fakeDiscord();
+    const refusing: DiscordPort = {
+      ...discord,
+      async sendDirectMessage() {
+        throw new Error('Cannot send messages to this user');
+      },
+    };
+    const executor = createExecutor({ reportQueue: renderer, discord: refusing, store, mode: mode() });
+    await executor.execute([warnCase, warnDm], 'manual');
+    expect(store.cases()[0]?.metadata).toEqual({ dm: 'failed' });
+    await executor.execute([warnCase, warnDm], 'manual');
+    expect(store.cases()[0]?.metadata).toEqual({ dm: 'failed' });
+  });
+});
+
 describe('executor: replays return the original record result (round 2)', () => {
   const submit: Effect = {
     kind: 'submitReport',

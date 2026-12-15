@@ -306,9 +306,10 @@ async function apply(effect: Effect, ctx: ApplyContext): Promise<EffectOutcome> 
     }
     const claim = await store.claimEffect(key, effect.kind);
     if (!claim.claimed) {
-      if (effect.kind === 'notifyUser' && (claim.outcome === 'applied' || claim.outcome === 'failed')) {
-        ctx.dmResults.set(key, claim.outcome === 'applied' ? 'sent' : 'failed');
-      }
+      // Only a DM known to have gone out updates its case on replay. A 'failed' claim may be a send Discord refused
+      // or a DM stopped by the kill switch before Discord was called; the first run already recorded which
+      // ('failed' or 'skipped'), so a replay leaves it.
+      if (effect.kind === 'notifyUser' && claim.outcome === 'applied') ctx.dmResults.set(key, 'sent');
       return { effect, status: 'duplicate', alreadyApplied: claim.outcome === 'applied' };
     }
     let result: ClaimedResult;
@@ -463,6 +464,9 @@ async function applyClaimed(effect: Effect, ctx: ApplyContext): Promise<unknown>
  * before either is recorded. A lock remembers what it replaced (in this process, and on its case); an unlock
  * restores exactly that and is refused when there is no open toolkit lock. After a restart with a lock whose case
  * was never written, the unlock is refused and staff unlock the channel by hand (channelControls is off by default).
+ * The same goes for a second lock whose case was not saved and is replayed by a fresh process: the replay saves a
+ * newer lock case without the recovery snapshot (only the old process held it, and the used key keeps the lock from
+ * running again), so the unlock is refused and staff unlock by hand.
  */
 async function applyChannelLock(effect: EffectOf<'setChannelLock'>, ctx: ApplyContext): Promise<undefined> {
   const channelKey = `${effect.guildId}\u0000${effect.channelId}`;

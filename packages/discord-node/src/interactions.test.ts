@@ -280,6 +280,31 @@ describe('createInteractionRouter', () => {
     expect(calls).toEqual([DEFER, edit(FULL_STOP_REPLY)]);
   });
 
+  it('judges an in-batch repeat by the original effect (round 3)', async () => {
+    const { router } = setup([
+      { effect: untimeout, status: 'applied' },
+      { effect: untimeout, status: 'skipped', why: 'duplicate' },
+    ]);
+    const { interaction, calls } = fakeInteraction('command', { commandName: 'untimeout' });
+    await router(interaction);
+    expect(calls).toEqual([DEFER, ['deleteReply', undefined], ['followUp', { content: 'Timeout removed.', allowedMentions: { parse: [] } }]]);
+
+    const failed = setup([
+      { effect: untimeout, status: 'failed', error: new Error('Missing Permissions') },
+      { effect: untimeout, status: 'skipped', why: 'duplicate' },
+    ]);
+    const second = fakeInteraction('command', { commandName: 'untimeout' });
+    await failed.router(second.interaction);
+    expect(second.calls).toEqual([DEFER, edit(NOT_APPLIED_REPLY)]);
+  });
+
+  it('does not claim success for a repeat whose original is not in the batch (round 3)', async () => {
+    const { router } = setup([{ effect: untimeout, status: 'skipped', why: 'duplicate' }]);
+    const { interaction, calls } = fakeInteraction('command', { commandName: 'untimeout' });
+    await router(interaction);
+    expect(calls).toEqual([DEFER, edit(NOT_APPLIED_REPLY)]);
+  });
+
   it('does not claim success when an effect failed', async () => {
     const { router } = setup([{ effect: untimeout, status: 'failed', error: new Error('Missing Permissions') }]);
     const { interaction, calls } = fakeInteraction('command', { commandName: 'untimeout' });

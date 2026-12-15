@@ -277,7 +277,15 @@ function notApplied(o: EffectOutcome, refusalExplains: boolean): boolean {
  */
 export function replyFor(reply: HandlerReply | undefined, result: ExecutionResult): { content: string; ephemeral: boolean; overridden: boolean } {
   const base = reply ?? { content: 'Done.', ephemeral: true };
-  const outcomes = result.outcomes.filter((o) => o.effect.kind !== 'notifyUser');
+  // The planner skips a key repeated within the batch; the original's outcome speaks for both.
+  const ranKeys = new Set(
+    result.outcomes.filter((o) => !(o.status === 'skipped' && o.why === 'duplicate')).map((o) => o.effect.idempotencyKey),
+  );
+  const isRepeat = (o: EffectOutcome): boolean =>
+    o.status === 'skipped' &&
+    o.why === 'duplicate' &&
+    (ranKeys.has(o.effect.idempotencyKey) || ranKeys.has(DRY_RUN_KEY_PREFIX + o.effect.idempotencyKey));
+  const outcomes = result.outcomes.filter((o) => o.effect.kind !== 'notifyUser' && !isRepeat(o));
   const saved = outcomes.filter((o) => CASE_KINDS.has(o.effect.kind) && (o.status === 'applied' || o.alreadyApplied)).map(caseNumberIn);
   const savedNote = saved.length > 0 ? `\nSaved as case ${saved.filter((n) => n !== undefined).map((n) => `#${n}`).join(', ')}.` : '';
   const replace = (content: string) => ({ content: savedNote && !content.includes('Saved as case') ? content + savedNote : content, ephemeral: true, overridden: true });
