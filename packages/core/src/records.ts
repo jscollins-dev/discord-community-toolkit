@@ -161,3 +161,13 @@ export interface KillSwitchChange {
 
 /** conflict: another change landed first; `current` is the state in force. */
 export type KillSwitchResult = { readonly result: 'applied' } | { readonly result: 'conflict'; readonly current: KillSwitchState };
+
+/**
+ * What a record write decided, kept with its idempotency key in the same transaction, so a replay gets the original
+ * answer: written (with the case number for a case), or the intake, transition or kill-switch result.
+ */
+export type RecordResult =
+  | { readonly result: 'written'; readonly caseNumber?: number }
+  | ReportIntakeResult
+  | TransitionResult
+  | KillSwitchResult;

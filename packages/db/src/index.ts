@@ -10,3 +10,4 @@ export {
   killSwitchStateOf,
   schemaEnums,
 } from './schema.js';
+export type { StoredRecordResult } from './schema.js';

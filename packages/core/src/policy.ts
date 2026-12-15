@@ -216,7 +216,9 @@ export type OutcomeDetail =
   | { readonly caseNumber: number; readonly dm?: DmStatus }
   | ReportIntakeResult
   | TransitionResult
-  | KillSwitchResult;
+  | KillSwitchResult
+  /** An unlock with no open toolkit lock on the channel to undo. */
+  | { readonly result: 'not-locked' };
 
 export interface EffectOutcome {
   /** The effect as executed (after any dry-run rewrite), or as given when skipped. */

@@ -7,10 +7,17 @@
  */
 import { evaluateMessage, type AutomodRule } from '@dctk/automod';
 import { exampleConfig } from '@dctk/config/examples';
-import { killSwitchOf, systemClock, type MessageCreated } from '@dctk/core';
+import { killSwitchOf, systemClock, type Effect } from '@dctk/core';
 import { createMemoryStore } from '@dctk/core/testing';
-import { createDiscordJsPort, createExecutor, createGatewayClient, startReadyz } from '@dctk/discord-node';
-import { Events } from 'discord.js';
+import {
+  attachGatewayEvents,
+  createDiscordJsPort,
+  createExecutor,
+  createGatewayClient,
+  formatSafeError,
+  safeError,
+  startReadyz,
+} from '@dctk/discord-node';
 
 const token = process.env['DISCORD_TOKEN'];
 if (!token) {
@@ -27,27 +34,19 @@ const executor = createExecutor({
   store,
   // A moderator's stored change wins; until there is one, the configured starting state applies.
   mode: async () => ({ killSwitch: await killSwitchOf(store, config.guildId, config.safety.killSwitch), dryRun: config.safety.dryRun }),
+  // A real app renders cards with @dctk/reports (queueText and queueButtons). This example has no report commands.
+  reportQueue: { channelId: config.channels.reports, render: (report) => ({ content: `Report ${report.reportId} · ${report.status}` }) },
 });
 
-gateway.client.on(Events.MessageCreate, (message) => {
-  if (!message.inGuild() || message.guildId !== config.guildId) return;
-  const event: MessageCreated = {
-    kind: 'message.created',
-    eventId: message.id,
-    guildId: message.guildId,
-    channelId: message.channelId,
-    messageId: message.id,
-    authorId: message.author.id,
-    authorIsBot: message.author.bot,
-    // Empty unless the Message Content intent is on; never stored.
-    ...(config.modules.automod.messageContent ? { content: message.content } : {}),
-    mentionCount: message.mentions.users.size + message.mentions.roles.size,
-    createdAt: message.createdAt,
-  };
-  const effects = evaluateMessage(rules, event, { config, clock: systemClock });
-  void executor.execute(effects, 'automated').then((result) => {
-    for (const { effect, error } of result.failed) console.error(`effect ${effect.kind} failed`, error);
-  });
+// Joins and messages take the same automated path: rules, then the executor (kill switch, dry-run, idempotency).
+// Metadata only for the configured guild; message text only if the config opts in, never stored.
+const runAutomated = async (effects: readonly Effect[]) => {
+  const result = await executor.execute(effects, 'automated');
+  for (const o of result.outcomes) if (o.error !== undefined) console.error(formatSafeError(safeError(`automod effect ${o.effect.kind}`, o.error)));
+};
+attachGatewayEvents(gateway.client, config, {
+  onMessageCreated: (event) => runAutomated(evaluateMessage(rules, event, { config, clock: systemClock })),
+  onMemberJoined: (event) => runAutomated(rules.flatMap((rule) => rule.onMemberJoined?.(event, { config, clock: systemClock }) ?? [])),
 });
 
 const readyz = await startReadyz({

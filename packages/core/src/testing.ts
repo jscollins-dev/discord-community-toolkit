@@ -1,13 +1,15 @@
 import type { EffectKind } from './effects.js';
 import type { Snowflake } from './events.js';
 import { readPortOf, type ClaimOutcome, type ReadPort, type Store } from './ports.js';
-import type { CaseRecord, KillSwitchState, NewCase, NewCaseNote, ReportIntakeResult, ReportRecord, TransitionResult } from './records.js';
+import type { CaseRecord, KillSwitchState, NewCase, NewCaseNote, RecordResult, ReportIntakeResult, ReportRecord, TransitionResult } from './records.js';
 
 export interface ClaimRecord {
   readonly kind: EffectKind | 'record';
   readonly outcome: ClaimOutcome | 'claimed';
   /** Set for claims made with claimEffect (records complete in the same step). */
   readonly claimedAt?: Date;
+  /** For record claims: what the write decided. */
+  readonly result?: RecordResult;
 }
 
 export interface MemoryStore extends Store {
@@ -44,11 +46,13 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
   const pair = (a: string, b: string) => `${a}\u0000${b}`;
   const reportAt = (guildId: Snowflake, reportId: string) => reports.findIndex((r) => r.guildId === guildId && r.reportId === reportId);
   /** Claims a key for a record write. Synchronous, so the caller's write that follows is part of the same step. */
-  const claimForRecord = (key: string): boolean => {
+  const claimForRecord = (key: string, result: RecordResult = { result: 'written' }): boolean => {
     if (claimed.has(key)) return false;
-    claimed.set(key, { kind: 'record', outcome: 'applied' });
+    claimed.set(key, { kind: 'record', outcome: 'applied', result: copy(result) });
     return true;
   };
+  /** Case created under each key, for caseByKey. */
+  const caseKeys = new Map<string, { guildId: Snowflake; caseNumber: number }>();
   // Every write below prepares its decision and rows first (anything that can throw, such as the clock), then
   // claims and commits with no await and nothing that can throw in between: a failed attempt reserves nothing.
   const prepareCase = (input: NewCase): CaseRecord => {
@@ -88,8 +92,9 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
     async createCase(key, input) {
       if (claimed.has(key)) return undefined;
       const row = prepareCase(input);
-      claimForRecord(key);
+      claimForRecord(key, { result: 'written', caseNumber: row.caseNumber });
       cases.push(row);
+      caseKeys.set(key, { guildId: row.guildId, caseNumber: row.caseNumber });
       return { caseNumber: row.caseNumber };
     },
     async addCaseNote(key, input) {
@@ -100,8 +105,25 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
       notes.push(copy(input));
       return true;
     },
+    async recordResult(key) {
+      const claim = claimed.get(key);
+      return claim?.kind === 'record' ? copy(claim.result) : undefined;
+    },
+    async caseByKey(key) {
+      const at = caseKeys.get(key);
+      return at ? copy(cases.find((c) => c.guildId === at.guildId && c.caseNumber === at.caseNumber)) : undefined;
+    },
     async getCase(guildId, caseNumber) {
       return copy(cases.find((c) => c.guildId === guildId && c.caseNumber === caseNumber));
+    },
+    async setCaseDm(guildId, caseNumber, dm) {
+      const index = cases.findIndex((c) => c.guildId === guildId && c.caseNumber === caseNumber);
+      const found = cases[index];
+      if (!found) throw new Error(`no case #${caseNumber}`);
+      cases[index] = { ...found, metadata: { ...found.metadata, dm } };
+    },
+    async latestChannelCase(guildId, channelId, types) {
+      return copy(cases.findLast((c) => c.guildId === guildId && c.channelId === channelId && types.includes(c.type)));
     },
     async listCases(guildId, targetUserId, limit) {
       return copy(cases.filter((c) => c.guildId === guildId && c.targetUserId === targetUserId).reverse().slice(0, limit));
@@ -136,7 +158,7 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
       }
       // Then commit: identity, key and rows together.
       intakes.add(identity);
-      claimForRecord(key);
+      claimForRecord(key, decision);
       if (row) reports.push(row);
       if (open && decision.result === 'folded') {
         reports[reportAt(open.guildId, open.reportId)] = { ...open, duplicateCount: open.duplicateCount + 1 };
@@ -148,10 +170,11 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
       const index = reportAt(input.guildId, input.reportId);
       const report = reports[index];
       if (!report || report.duplicateOf !== null || !input.from.includes(report.status)) {
-        claimForRecord(key);
-        return conflict(input.guildId, input.reportId);
+        const refused = conflict(input.guildId, input.reportId);
+        claimForRecord(key, refused);
+        return refused;
       }
-      claimForRecord(key);
+      claimForRecord(key, { result: 'applied' });
       reports[index] = {
         ...report,
         status: input.to,
@@ -164,12 +187,14 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
       const index = reportAt(input.guildId, input.reportId);
       const report = reports[index];
       if (!report || report.duplicateOf !== null || !input.from.includes(report.status)) {
-        claimForRecord(key);
-        return conflict(input.guildId, input.reportId);
+        const refused = conflict(input.guildId, input.reportId);
+        claimForRecord(key, refused);
+        return refused;
       }
       const row = prepareCase({ ...input.case, guildId: report.guildId });
-      claimForRecord(key);
+      claimForRecord(key, { result: 'applied', caseNumber: row.caseNumber });
       cases.push(row);
+      caseKeys.set(key, { guildId: row.guildId, caseNumber: row.caseNumber });
       reports[index] = { ...report, status: 'escalated', caseNumber: row.caseNumber };
       return { result: 'applied', caseNumber: row.caseNumber };
     },
@@ -210,9 +235,14 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
       return killSwitch.get(guildId);
     },
     async setKillSwitch(key, input) {
-      if (!claimForRecord(key)) return undefined;
+      if (claimed.has(key)) return undefined;
       const current = killSwitch.get(input.guildId) ?? input.configured;
-      if (current !== input.from) return { result: 'conflict', current };
+      if (current !== input.from) {
+        const refused = { result: 'conflict' as const, current };
+        claimForRecord(key, refused);
+        return refused;
+      }
+      claimForRecord(key, { result: 'applied' });
       killSwitch.set(input.guildId, input.state);
       return { result: 'applied' };
     },

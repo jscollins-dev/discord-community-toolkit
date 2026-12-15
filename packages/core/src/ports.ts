@@ -1,7 +1,10 @@
+import type { MessageButton } from './commands.js';
 import type { EffectKind } from './effects.js';
 import type { Snowflake } from './events.js';
 import type {
   CaseRecord,
+  CaseType,
+  DmStatus,
   EscalationCase,
   KillSwitchChange,
   KillSwitchResult,
@@ -13,6 +16,7 @@ import type {
   ReportIntakeResult,
   ReportRecord,
   ReportStatus,
+  RecordResult,
   ReportTransition,
   TransitionResult,
 } from './records.js';
@@ -23,13 +27,47 @@ export interface Clock {
 
 export const systemClock: Clock = { now: () => new Date() };
 
-/** The Discord actions the executor may take. Implemented by an adapter, such as discord-node. */
+/** The @everyone permissions a channel lock changes. */
+export const CHANNEL_LOCK_PERMISSIONS = ['SendMessages', 'SendMessagesInThreads', 'CreatePublicThreads', 'CreatePrivateThreads'] as const;
+export type ChannelLockPermission = (typeof CHANNEL_LOCK_PERMISSIONS)[number];
+/** What @everyone's overwrite held for each lock permission. */
+export type ChannelLockState = Readonly<Record<ChannelLockPermission, 'allow' | 'deny' | 'inherit'>>;
+
+/** A message the bot posts in a staff channel: text and, optionally, buttons. Mentions never ping. */
+export interface BotMessage {
+  readonly content: string;
+  readonly buttons?: readonly MessageButton[];
+}
+
+/**
+ * The Discord actions the executor may take. Implemented by an adapter, such as discord-node. Every member and
+ * channel action carries the reason into Discord's audit log. A method throws when Discord refuses.
+ */
 export interface DiscordPort {
   deleteMessage(input: { guildId: Snowflake; channelId: Snowflake; messageId: Snowflake; reason: string }): Promise<void>;
   timeoutMember(input: { guildId: Snowflake; userId: Snowflake; durationMs: number; reason: string }): Promise<void>;
+  untimeoutMember(input: { guildId: Snowflake; userId: Snowflake; reason: string }): Promise<void>;
   kickMember(input: { guildId: Snowflake; userId: Snowflake; reason: string }): Promise<void>;
   banMember(input: { guildId: Snowflake; userId: Snowflake; deleteMessageSeconds: number; reason: string }): Promise<void>;
-  sendMessage(input: { channelId: Snowflake; content: string }): Promise<void>;
+  unbanMember(input: { guildId: Snowflake; userId: Snowflake; reason: string }): Promise<void>;
+  /** 0 turns slowmode off. */
+  setSlowmode(input: { guildId: Snowflake; channelId: Snowflake; seconds: number; reason: string }): Promise<void>;
+  /**
+   * Locking denies @everyone the CHANNEL_LOCK_PERMISSIONS and returns what @everyone's overwrite held for them
+   * before. Unlocking puts `restore` back (from the lock's case), so a channel that was read-only stays read-only.
+   */
+  setChannelLock(
+    input: { guildId: Snowflake; channelId: Snowflake; reason: string } & ({ locked: true } | { locked: false; restore: ChannelLockState }),
+  ): Promise<ChannelLockState>;
+  /**
+   * A direct message about something in this guild. The adapter names the guild in it, since handlers do not know
+   * its name. Throws when the member does not accept DMs from the bot.
+   */
+  sendDirectMessage(input: { guildId: Snowflake; userId: Snowflake; content: string }): Promise<void>;
+  /** Posts to a channel and returns the new message's ID. */
+  sendMessage(input: { channelId: Snowflake } & BotMessage): Promise<{ messageId: Snowflake }>;
+  /** Replaces a bot message's text and buttons. */
+  editMessage(input: { channelId: Snowflake; messageId: Snowflake } & BotMessage): Promise<void>;
 }
 
 /**
@@ -81,6 +119,28 @@ export interface Store {
   getCase(guildId: Snowflake, caseNumber: number): Promise<CaseRecord | undefined>;
   /** Newest first. */
   listCases(guildId: Snowflake, targetUserId: Snowflake, limit: number): Promise<readonly CaseRecord[]>;
+  /**
+   * Sets metadata.dm on a case that was recorded before its DM was sent (a warn: case first, then the DM that tells
+   * the member its number). Executor use. SQL:
+   *   UPDATE mod_cases SET metadata = jsonb_set(metadata, '{dm}', to_jsonb($3::text)) WHERE guild_id = $1 AND case_number = $2
+   */
+  setCaseDm(guildId: Snowflake, caseNumber: number, dm: DmStatus): Promise<void>;
+  /**
+   * What the record write that claimed this key decided (createCase, addCaseNote, submitReport, transitionReport,
+   * escalateReport, setReportIntakeMuted, setKillSwitch). undefined when no record write claimed it. Lets a replay
+   * act on the original result: an applied record satisfies its dependents, a refused one keeps them blocked.
+   * SQL: applied_effects.result (jsonb, nullable), set by the record write in the same transaction as its claim
+   * row and the record itself; read with SELECT result FROM applied_effects WHERE idempotency_key = $1. NULL (no
+   * record write claimed the key, or a v0.1.0 row) reads as undefined.
+   */
+  recordResult(key: string): Promise<RecordResult | undefined>;
+  /**
+   * The case created under this key (by recordCase or escalateReport). SQL: SELECT ... FROM mod_cases WHERE
+   * idempotency_key = $1.
+   */
+  caseByKey(key: string): Promise<CaseRecord | undefined>;
+  /** The newest case of one of these types on this channel, such as the last lock or unlock. Executor use. */
+  latestChannelCase(guildId: Snowflake, channelId: Snowflake, types: readonly CaseType[]): Promise<CaseRecord | undefined>;
 
   /**
    * Files a report, rechecking intake inside the same transaction: muted, then the reporter's cooldown (duplicates

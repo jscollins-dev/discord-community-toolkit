@@ -23,6 +23,9 @@ describe('intentsFor', () => {
   });
 });
 
+/** These tests post no report cards. */
+const noCards = { channelId: '100000000000000003', render: () => ({ content: '' }) };
+
 describe('executor', () => {
   const g = '100000000000000001';
   const modLog = '100000000000000002';
@@ -33,7 +36,19 @@ describe('executor', () => {
     timeoutMember: async () => void calls.push('timeout'),
     kickMember: async () => void calls.push('kick'),
     banMember: async () => void calls.push('ban'),
-    sendMessage: async ({ content }) => void calls.push(`send:${content}`),
+    untimeoutMember: async () => void calls.push('untimeout'),
+    unbanMember: async () => void calls.push('unban'),
+    setSlowmode: async () => void calls.push('slowmode'),
+    setChannelLock: async () => {
+      calls.push('lock');
+      return { SendMessages: 'inherit', SendMessagesInThreads: 'inherit', CreatePublicThreads: 'inherit', CreatePrivateThreads: 'inherit' };
+    },
+    sendDirectMessage: async () => void calls.push('dm'),
+    sendMessage: async ({ content }) => {
+      calls.push(`send:${content}`);
+      return { messageId: '1' };
+    },
+    editMessage: async () => void calls.push('edit'),
     ...overrides,
   });
   const normal = async () => ({ killSwitch: 'normal' as const, dryRun: false });
@@ -50,7 +65,7 @@ describe('executor', () => {
 
   it('applies an effect once, even if the same event is replayed', async () => {
     calls.length = 0;
-    const executor = createExecutor({ discord: discord(), store: createMemoryStore(), mode: normal });
+    const executor = createExecutor({ reportQueue: noCards, discord: discord(), store: createMemoryStore(), mode: normal });
     await executor.execute([timeout], 'automated');
     const replay = await executor.execute([timeout], 'automated');
     expect(calls).toEqual(['timeout']);
@@ -59,7 +74,7 @@ describe('executor', () => {
 
   it('applies an effect once when two deliveries of it run at the same time', async () => {
     calls.length = 0;
-    const executor = createExecutor({ discord: discord(), store: createMemoryStore(), mode: normal });
+    const executor = createExecutor({ reportQueue: noCards, discord: discord(), store: createMemoryStore(), mode: normal });
     await Promise.all([executor.execute([timeout, banCase], 'manual'), executor.execute([timeout, banCase], 'manual')]);
     expect(calls).toEqual(['timeout']);
   });
@@ -68,7 +83,7 @@ describe('executor', () => {
     calls.length = 0;
     const store = createMemoryStore();
     const failing = discord({ banMember: async () => Promise.reject(new Error('missing permissions')) });
-    const result = await createExecutor({ discord: failing, store, mode: normal }).execute([ban, banCase], 'manual');
+    const result = await createExecutor({ reportQueue: noCards, discord: failing, store, mode: normal }).execute([ban, banCase], 'manual');
     expect(result.outcomes.map((o) => [o.effect.kind, o.status])).toEqual([
       ['banMember', 'failed'],
       ['recordCase', 'skipped'],
@@ -80,7 +95,7 @@ describe('executor', () => {
   it('numbers the case and posts it once the action succeeded', async () => {
     calls.length = 0;
     const store = createMemoryStore();
-    const result = await createExecutor({ discord: discord(), store, mode: normal }).execute([ban, banCase], 'manual');
+    const result = await createExecutor({ reportQueue: noCards, discord: discord(), store, mode: normal }).execute([ban, banCase], 'manual');
     expect(result.outcomes[1]).toMatchObject({ status: 'applied', detail: { caseNumber: 1 } });
     expect(calls).toEqual(['ban', 'send:Case #1 · Ban <@200>: raid']);
     expect(store.cases()[0]?.reason).toBe('raid');
@@ -90,7 +105,7 @@ describe('executor', () => {
     calls.length = 0;
     const store = createMemoryStore();
     const flaky: Store = { ...store, completeEffect: async () => Promise.reject(new Error('database blip')) };
-    const result = await createExecutor({ discord: discord(), store: flaky, mode: normal, completionRetryDelaysMs: [0, 0] }).execute([ban, banCase], 'manual');
+    const result = await createExecutor({ reportQueue: noCards, discord: discord(), store: flaky, mode: normal, completionRetryDelaysMs: [0, 0] }).execute([ban, banCase], 'manual');
     expect(result.outcomes.map((o) => [o.effect.kind, o.status])).toEqual([
       ['banMember', 'applied'],
       ['recordCase', 'applied'],
@@ -106,7 +121,7 @@ describe('executor', () => {
       ...store,
       completeEffect: async (key, outcome) => (failures-- > 0 ? Promise.reject(new Error('database blip')) : store.completeEffect(key, outcome)),
     };
-    await createExecutor({ discord: discord(), store: flaky, mode: normal, completionRetryDelaysMs: [0, 0] }).execute([ban], 'manual');
+    await createExecutor({ reportQueue: noCards, discord: discord(), store: flaky, mode: normal, completionRetryDelaysMs: [0, 0] }).execute([ban], 'manual');
     expect(store.claims().get('evt-2:ban')?.outcome).toBe('applied');
     expect(await store.listUnfinishedClaims(new Date(Date.now() + 1000))).toEqual([]);
   });
@@ -120,7 +135,7 @@ describe('executor', () => {
       completeEffect: async (key, outcome) => (outage ? Promise.reject(new Error('outage')) : store.completeEffect(key, outcome)),
       createCase: async (key, input) => (outage ? Promise.reject(new Error('outage')) : store.createCase(key, input)),
     };
-    const executor = createExecutor({ discord: discord(), store: flaky, mode: normal, completionRetryDelaysMs: [0, 0] });
+    const executor = createExecutor({ reportQueue: noCards, discord: discord(), store: flaky, mode: normal, completionRetryDelaysMs: [0, 0] });
     const first = await executor.execute([ban, banCase], 'manual');
     expect(first.outcomes.map((o) => o.status)).toEqual(['applied', 'failed']);
     outage = false;
@@ -142,7 +157,7 @@ describe('executor', () => {
       ...store,
       createCase: async (key, input) => (failCase ? Promise.reject(new Error('database blip')) : store.createCase(key, input)),
     };
-    const executor = createExecutor({ discord: discord(), store: flaky, mode: normal });
+    const executor = createExecutor({ reportQueue: noCards, discord: discord(), store: flaky, mode: normal });
     const first = await executor.execute([ban, banCase], 'manual');
     expect(first.outcomes.map((o) => o.status)).toEqual(['applied', 'failed']);
     failCase = false;
@@ -157,7 +172,7 @@ describe('executor', () => {
   it('lets only one of two racing kill-switch changes land, and records no case for the loser', async () => {
     calls.length = 0;
     const store = createMemoryStore();
-    const executor = createExecutor({ discord: discord(), store, mode: normal });
+    const executor = createExecutor({ reportQueue: noCards, discord: discord(), store, mode: normal });
     const change = (key: string, state: 'full-stop' | 'pause-automation'): Effect[] => [
       { kind: 'setKillSwitch', idempotencyKey: `${key}:set`, reason: 'incident', guildId: g, from: 'normal', state, configured: 'normal', actorId: '100000000000000300' },
       {
@@ -178,7 +193,7 @@ describe('executor', () => {
 
   it('applies nothing from automation while paused', async () => {
     calls.length = 0;
-    const executor = createExecutor({ discord: discord(), store: createMemoryStore(), mode: async () => ({ killSwitch: 'pause-automation', dryRun: false }) });
+    const executor = createExecutor({ reportQueue: noCards, discord: discord(), store: createMemoryStore(), mode: async () => ({ killSwitch: 'pause-automation', dryRun: false }) });
     await executor.execute([timeout], 'automated');
     expect(calls).toEqual([]);
   });

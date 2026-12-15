@@ -86,6 +86,13 @@ describe('integrity', () => {
     expect(outcome?.default).toBe('applied');
   });
 
+  it('stores record results on the claim row, NULL for older and non-record rows', () => {
+    const result = columns(appliedEffects).find((c) => c.name === 'result');
+    expect(result?.getSQLType()).toBe('jsonb');
+    expect(result?.notNull).toBe(false);
+    expect(result?.hasDefault).toBe(false);
+  });
+
   it('maps legacy case rows to a case type', () => {
     expect(caseTypeOf({ type: null, action: 'automod' })).toBe('automod-alert');
     expect(caseTypeOf({ type: null, action: 'ban' })).toBe('ban');
