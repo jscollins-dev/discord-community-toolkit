@@ -33,6 +33,12 @@ export const toolkitConfigSchema = z.strictObject({
             slowmodeSeconds: z.int().min(0).max(21_600).default(0),
             /** Channels the slowmode suggestion names. A join has no channel of its own. Empty = no suggestion. */
             slowmodeChannelIds: z.array(snowflake).default([]),
+            /**
+             * Apply the slowmode automatically (still needs moderation.channelControls). Off, the alert only suggests
+             * it. Automated actions beyond alerts need the server owner's separate approval after dry-run review, so
+             * keep this off until that approval: turning dry-run off for manual moderation must not start it.
+             */
+            liveSlowmode: z.boolean().default(false),
           })
           .prefault({}),
         /** One member posting many messages across several channels in a short window. Metadata only. */

@@ -51,18 +51,24 @@ describe('join burst', () => {
     expect(feed([...joins, join(8), join(8)]).effects).toEqual([]);
   });
 
-  it('emits a slowmode only with slowmodeSeconds > 0, target channels and channel controls on; the alert says suggested', () => {
+  it('emits a live slowmode only with liveSlowmode, slowmodeSeconds > 0, target channels and channel controls on', () => {
     const events = Array.from({ length: 10 }, (_, n) => join(n));
-    const withSlowmode = (slowmodeSeconds: number, slowmodeChannelIds: string[], channelControls = true): AutomodConfig => ({
+    const withSlowmode = (slowmodeSeconds: number, slowmodeChannelIds: string[], channelControls = true, liveSlowmode = true): AutomodConfig => ({
       ...config,
       modules: {
-        automod: { ...config.modules.automod, joinBurst: { ...config.modules.automod.joinBurst, slowmodeSeconds, slowmodeChannelIds } },
+        automod: { ...config.modules.automod, joinBurst: { ...config.modules.automod.joinBurst, slowmodeSeconds, slowmodeChannelIds, liveSlowmode } },
         moderation: { channelControls },
       },
     });
     expect(feed(events, withSlowmode(0, [ids.channels[0]])).effects.map((e) => e.kind)).toEqual(['recordCase']);
     expect(feed(events, withSlowmode(30, [])).effects.map((e) => e.kind)).toEqual(['recordCase']);
     expect(feed(events, withSlowmode(30, [ids.channels[0]], false)).effects.map((e) => e.kind)).toEqual(['recordCase']);
+
+    // Without the separate opt-in, a non-dry-run plan still applies nothing: the alert only suggests the slowmode.
+    const suggestedOnly = feed(events, withSlowmode(30, [ids.channels[0]], true, false)).effects;
+    expect(suggestedOnly.map((e) => e.kind)).toEqual(['recordCase']);
+    expect(planEffects(suggestedOnly, { mode: { killSwitch: 'normal', dryRun: false }, origin: 'automated' }).run.map((e) => e.kind)).toEqual(['recordCase']);
+    expect(suggestedOnly[0]).toMatchObject({ modLog: { summary: expect.stringContaining(`slowmode 30s suggested in <#${ids.channels[0]}>`) } });
     const on = feed(events, withSlowmode(30, [ids.channels[0]])).effects;
     expect(on[1]).toMatchObject({ kind: 'setSlowmode', channelId: ids.channels[0], seconds: 30 });
     const alert = on[0];
@@ -115,7 +121,28 @@ describe('mass mention', () => {
   });
 });
 
+describe('join-burst alert length', () => {
+  it('names at most five channels and counts the rest, staying well under 2000 characters', () => {
+    const many = Array.from({ length: 100 }, (_, n) => `1000000000000020${String(n).padStart(2, '0')}`);
+    const cfg: AutomodConfig = {
+      ...config,
+      modules: { ...config.modules, automod: { ...config.modules.automod, joinBurst: { ...config.modules.automod.joinBurst, slowmodeSeconds: 30, slowmodeChannelIds: many } } },
+    };
+    const [alert] = feed(Array.from({ length: 10 }, (_, n) => join(n)), cfg).effects;
+    if (alert?.kind !== 'recordCase') throw new Error('no alert');
+    expect(alert.modLog.summary).toContain('and 95 more');
+    expect(alert.modLog.summary.match(/<#/g)).toHaveLength(5);
+    expect(alert.modLog.summary.length).toBeLessThan(1000);
+  });
+});
+
 describe('stale replays', () => {
+  it('a replay exactly at the window cutoff is expired and does not start a quiet period', () => {
+    const replay = runAutomod(initialAutomodState, message(1, { mentionCount: 50, createdAt: at(0) }), config, at(60));
+    expect(replay.effects).toEqual([]);
+    expect(runAutomod(replay.state, message(2, { mentionCount: 50, createdAt: at(60.001) }), config, at(60.001)).effects).toHaveLength(1);
+  });
+
   it('an old message replayed after its window is not counted and cannot trigger an alert', () => {
     // 7 fresh messages across channels, then a replay of a message from 10 minutes ago: still under the threshold.
     const fresh = Array.from({ length: 7 }, (_, n) => message(n, { createdAt: at(600 + n) }));
@@ -158,7 +185,7 @@ describe('automod output', () => {
     const cfg: AutomodConfig = {
       ...config,
       modules: {
-        automod: { ...config.modules.automod, joinBurst: { ...config.modules.automod.joinBurst, slowmodeSeconds: 10, slowmodeChannelIds: [ids.channels[0]] } },
+        automod: { ...config.modules.automod, joinBurst: { ...config.modules.automod.joinBurst, slowmodeSeconds: 10, slowmodeChannelIds: [ids.channels[0]], liveSlowmode: true } },
         moderation: { channelControls: true },
       },
     };

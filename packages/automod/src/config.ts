@@ -15,6 +15,11 @@ export interface AutomodConfig {
         readonly slowmodeSeconds: number;
         /** Channels the slowmode goes on. A join has no channel of its own. Empty = alert only. */
         readonly slowmodeChannelIds: readonly Snowflake[];
+        /**
+         * Emit the slowmode as a live effect. Off (the default), the alert only suggests it. Needs the server owner's
+         * separate approval: automated actions beyond alerts are approved on their own, after dry-run review.
+         */
+        readonly liveSlowmode: boolean;
       };
       readonly rapidPosting: { readonly messages: number; readonly distinctChannels: number; readonly windowSeconds: number };
       /** At most one alert per member per window. */

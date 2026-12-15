@@ -20,7 +20,8 @@ export const RULE_IDS = { joinBurst: 'join-burst', rapidPosting: 'rapid-posting'
  */
 function eventTime(source: Date, now: Date, windowMs: number): number | undefined {
   const t = Math.min(source.getTime(), now.getTime());
-  return now.getTime() - t > windowMs ? undefined : t;
+  // At or before the cutoff is expired, matching the pruning below (entries are kept only while at > now - window).
+  return now.getTime() - t >= windowMs ? undefined : t;
 }
 
 const quietUser = (id: Snowflake) => `<@${id}> (\`${id}\`)`;
@@ -83,11 +84,12 @@ export function joinBurst(state: JoinBurstState, event: MemberJoined, config: Au
 
   const reason = `${joins.length} joins within ${rule.windowSeconds}s`;
   const key = `${event.eventId}:automod:${RULE_IDS.joinBurst}`;
-  // A slowmode is a live channel change: only with a positive setting, target channels, and channel controls on.
-  const channels = rule.slowmodeSeconds > 0 && config.modules.moderation.channelControls ? rule.slowmodeChannelIds : [];
+  const suggested = rule.slowmodeSeconds > 0 ? rule.slowmodeChannelIds : [];
+  // A live slowmode is an automated channel change: it needs its own opt-in (liveSlowmode) and channel controls.
+  const channels = rule.liveSlowmode && config.modules.moderation.channelControls ? suggested : [];
   const suggestion =
-    channels.length > 0
-      ? `slowmode ${rule.slowmodeSeconds}s suggested in ${channels.map((c) => `<#${c}>`).join(', ')}; consider /lock`
+    suggested.length > 0
+      ? `slowmode ${rule.slowmodeSeconds}s suggested in ${channelList(suggested)}; consider /lock`
       : 'consider /slowmode or /lock';
   const effects: Effect[] = [
     alert({
@@ -115,6 +117,15 @@ export function joinBurst(state: JoinBurstState, event: MemberJoined, config: Au
     ),
   ];
   return { state: { joins, quietUntil: now.getTime() + windowMs }, effects };
+}
+
+const CHANNELS_NAMED = 5;
+
+/** The first few channels, then a count, so the alert stays well under Discord's message limit. */
+function channelList(channels: readonly Snowflake[]): string {
+  const named = channels.slice(0, CHANNELS_NAMED).map((c) => `<#${c}>`).join(', ');
+  const rest = channels.length - CHANNELS_NAMED;
+  return rest > 0 ? `${named} and ${rest} more` : named;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
