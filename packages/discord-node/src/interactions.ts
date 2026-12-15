@@ -175,6 +175,7 @@ function refusalReply(outcome: EffectOutcome): string | undefined {
     case 'muted':
       return REPORT_NOT_FILED_REPLY;
     case 'conflict':
+      if ('current' in detail) return `Nothing changed: the kill switch was changed meanwhile and is now ${detail.current}.`;
       return detail.status === null ? 'That report no longer exists.' : `Nothing changed: that report is already ${detail.status}.`;
     default:
       return NOT_APPLIED_REPLY;
@@ -196,10 +197,12 @@ export function replyFor(reply: HandlerReply | undefined, result: ExecutionResul
     const text = refusalReply(refused);
     if (text !== undefined) return replace(text);
   }
+  // A dependent skipped behind a refusal (already answered) or a replay (the first run answered) is not a failure.
+  const explained = refused !== undefined || outcomes.some((o) => o.status === 'duplicate');
   const notApplied = outcomes.some(
     (o) =>
       o.status === 'failed' ||
-      (o.status === 'skipped' && o.why !== 'dry-run' && !(refused && o.why === 'dependency-skipped')),
+      (o.status === 'skipped' && o.why !== 'dry-run' && !(explained && o.why === 'dependency-skipped')),
   );
   if (notApplied) return replace(NOT_APPLIED_REPLY);
   const dryRun = result.outcomes.some((o) => o.why === 'dry-run' || o.effect.idempotencyKey.startsWith(DRY_RUN_KEY_PREFIX));

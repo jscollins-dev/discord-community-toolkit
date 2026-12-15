@@ -7,7 +7,7 @@
  */
 import { evaluateMessage, type AutomodRule } from '@dctk/automod';
 import { exampleConfig } from '@dctk/config/examples';
-import { killSwitchOf, systemClock } from '@dctk/core';
+import { killSwitchOf, systemClock, type Effect } from '@dctk/core';
 import { createMemoryStore } from '@dctk/core/testing';
 import {
   attachGatewayEvents,
@@ -35,13 +35,15 @@ const executor = createExecutor({
   mode: async () => ({ killSwitch: await killSwitchOf(store, config.guildId, config.safety.killSwitch), dryRun: config.safety.dryRun }),
 });
 
-// Metadata-only events for the configured guild; message text only if the config opts in, never stored.
+// Joins and messages take the same automated path: rules, then the executor (kill switch, dry-run, idempotency).
+// Metadata only for the configured guild; message text only if the config opts in, never stored.
+const runAutomated = async (effects: readonly Effect[]) => {
+  const result = await executor.execute(effects, 'automated');
+  for (const o of result.outcomes) if (o.error !== undefined) console.error(`effect ${o.effect.kind}:`, errorSummary(o.error));
+};
 attachGatewayEvents(gateway.client, config, {
-  async onMessageCreated(event) {
-    const effects = evaluateMessage(rules, event, { config, clock: systemClock });
-    const result = await executor.execute(effects, 'automated');
-    for (const { effect, error } of result.failed) console.error(`effect ${effect.kind} failed:`, errorSummary(error));
-  },
+  onMessageCreated: (event) => runAutomated(evaluateMessage(rules, event, { config, clock: systemClock })),
+  onMemberJoined: (event) => runAutomated(rules.flatMap((rule) => rule.onMemberJoined?.(event, { config, clock: systemClock }) ?? [])),
 });
 
 const readyz = await startReadyz({

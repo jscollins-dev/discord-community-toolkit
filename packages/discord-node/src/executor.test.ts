@@ -160,10 +160,22 @@ describe('executor: every effect kind', () => {
     expect(calls[0]?.input).toMatchObject({ content: 'Report intake muted for <@300000000000000002>' });
   });
 
-  it('sets the kill switch', async () => {
+  it('mutes report intake without a line when a note case posts it', async () => {
+    const { executor, store, calls } = setup();
+    const mute: Effect = { kind: 'muteReportIntake', idempotencyKey: k('mute2'), reason: 'report spam', guildId: G, userId: TARGET, muted: true, actorId: MOD };
+    expect((await executor.execute([mute], 'manual')).outcomes[0]?.status).toBe('applied');
+    expect(await store.isReportIntakeMuted(G, TARGET)).toBe(true);
+    expect(calls).toEqual([]);
+  });
+
+  it('sets the kill switch only from the state it was planned from', async () => {
     const { executor, store } = setup();
-    await executor.execute([{ kind: 'setKillSwitch', idempotencyKey: k('ks'), reason: 'raid', guildId: G, state: 'full-stop', actorId: MOD }], 'manual');
+    const change = (key: string, from: 'normal' | 'full-stop'): Effect => ({ kind: 'setKillSwitch', idempotencyKey: key, reason: 'raid', guildId: G, from, state: 'full-stop', configured: 'normal', actorId: MOD });
+    expect((await executor.execute([change(k('ks1'), 'normal')], 'manual')).outcomes[0]?.status).toBe('applied');
     expect(await store.getKillSwitch(G)).toBe('full-stop');
+    // A second change planned from the old state lost the race: refused, with the state in force.
+    const late = await executor.execute([change(k('ks2'), 'normal')], 'manual');
+    expect(late.outcomes[0]).toMatchObject({ status: 'refused', detail: { result: 'conflict', current: 'full-stop' } });
   });
 });
 
@@ -242,7 +254,7 @@ describe('executor: reports', () => {
       guildId: G,
       reportId: 'r1',
       from: ['open', 'claimed'],
-      case: caseFields('report-escalation'),
+      case: (({ guildId: _g, ...rest }) => rest)(caseFields('report-escalation')),
       modLog: { channelId: MOD_LOG, summary: 'Report r1 escalated' },
     };
     const result = await executor.execute([escalate], 'manual');
@@ -252,7 +264,82 @@ describe('executor: reports', () => {
   });
 });
 
+describe('executor: queue cards from committed state', () => {
+  const submitAndPost = (id: string): Effect[] => [
+    { kind: 'submitReport', idempotencyKey: `${id}:submit`, reason: 'spam', report: { reportId: id, guildId: G, reporterId: '301', reportedUserId: TARGET, messageLink: null }, policy: { cooldownSeconds: 0, duplicateWindowSeconds: 0 } },
+    { kind: 'postReportQueueItem', idempotencyKey: `${id}:queue`, reason: 'report', dependsOn: `${id}:submit`, guildId: G, reportId: id, channelId: QUEUE, text: 'planned text' },
+  ];
+  const move = (key: string, from: ('open' | 'claimed')[], to: 'claimed' | 'resolved'): Effect[] => [
+    { kind: 'transitionReport', idempotencyKey: key, reason: 'handled', guildId: G, reportId: 'r1', from, to, actorId: MOD },
+    { kind: 'updateReportQueueItem', idempotencyKey: `${key}:card`, reason: 'handled', dependsOn: key, guildId: G, reportId: 'r1', channelId: QUEUE, text: `planned ${to}`, buttons: [{ customId: 'report.resolve:r1', label: 'Resolve', style: 'success' }] },
+  ];
+
+  it('renders posts and edits from the stored report, not the planned text', async () => {
+    const { executor, calls } = setup({ queue: true });
+    await executor.execute(submitAndPost('r1'), 'manual');
+    await executor.execute(move('c1', ['open'], 'claimed'), 'manual');
+    expect(calls.map((c) => c.input['content'])).toEqual(['Report r1 (+0)', 'Report r1 (+0)']);
+    expect(calls[1]?.input).toMatchObject({ messageId: '700', buttons: [] });
+  });
+
+  it('cannot let a late claim edit overwrite a resolved card', async () => {
+    const store = createMemoryStore();
+    const { discord, calls } = fakeDiscord();
+    // Edits show the status they read from the store; the first edit is held until the resolve has committed.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let first = true;
+    const slowDiscord: DiscordPort = {
+      ...discord,
+      async editMessage(input) {
+        if (first) {
+          first = false;
+          await held;
+        }
+        return discord.editMessage(input);
+      },
+    };
+    const executor = createExecutor({
+      discord: slowDiscord,
+      store,
+      mode: mode(),
+      reportQueue: { channelId: QUEUE, render: (r) => ({ content: `status ${r.status}` }) },
+    });
+    await executor.execute(submitAndPost('r1'), 'manual');
+    const claim = executor.execute(move('c1', ['open'], 'claimed'), 'manual');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const resolve = executor.execute(move('c2', ['open', 'claimed'], 'resolved'), 'manual');
+    await new Promise((r) => setTimeout(r, 0));
+    release();
+    await Promise.all([claim, resolve]);
+    const edits = calls.filter((c) => c.method === 'editMessage').map((c) => c.input['content']);
+    expect(edits.at(-1)).toBe('status resolved');
+    expect((await store.getReport(G, 'r1'))?.status).toBe('resolved');
+  });
+
+  it('keeps the dry-run marker on rendered cards', async () => {
+    const { executor, calls } = setup({ queue: true, mode: { dryRun: true } });
+    await executor.execute(submitAndPost('r1'), 'manual');
+    expect(calls[0]?.input['content']).toBe('[DRY RUN] Report r1 (+0)');
+  });
+});
+
 describe('executor: dry-run, failures and replay', () => {
+  it('writes a case lost after its ban succeeded when the batch is replayed, without banning again', async () => {
+    const store = createMemoryStore();
+    const first = setup({ store, failing: ['sendMessage'] });
+    // Simulate a crash after the ban: the ban's key is applied, the case never ran.
+    await first.executor.execute([ban], 'manual');
+    const replay = setup({ store });
+    const result = await replay.executor.execute([ban, banCase], 'manual');
+    expect(result.outcomes.map((o) => [o.effect.kind, o.status])).toEqual([
+      ['banMember', 'duplicate'],
+      ['recordCase', 'applied'],
+    ]);
+    expect(replay.methods()).toEqual(['sendMessage']);
+    expect(store.cases()).toHaveLength(1);
+  });
+
   it('applies nothing external in dry-run: no ban, no DM, no case, only a marked mod-log line', async () => {
     const { executor, store, calls } = setup({ mode: { dryRun: true } });
     await executor.execute([dm, ban, banCase], 'manual');
@@ -283,7 +370,7 @@ describe('executor: dry-run, failures and replay', () => {
     const { executor, store, methods } = setup();
     await executor.execute([dm, ban, banCase], 'manual');
     const replay = await executor.execute([dm, ban, banCase], 'manual');
-    expect(replay.outcomes.map((o) => o.status)).toEqual(['duplicate', 'duplicate', 'skipped']);
+    expect(replay.outcomes.map((o) => o.status)).toEqual(['duplicate', 'duplicate', 'duplicate']);
     expect(methods()).toEqual(['sendDirectMessage', 'banMember', 'sendMessage']);
     expect(store.cases()).toHaveLength(1);
   });
