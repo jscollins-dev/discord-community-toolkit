@@ -1,5 +1,29 @@
 export { intentsFor, createGatewayClient, type GatewayClient } from './gateway.js';
+export {
+  attachGatewayEvents,
+  toMessageCreated,
+  toMemberJoined,
+  errorSummary,
+  type GatewayEventHandlers,
+  type MessageLike,
+  type JoinedMemberLike,
+} from './gateway-events.js';
 export { createDiscordJsPort } from './discord-port.js';
 export { createExecutor, type Executor, type ExecutorDeps, type ExecutionResult } from './executor.js';
-export { registerGuildCommands, createCommandRouter, type SlashCommand } from './commands.js';
+export { commandJson, registerGuildCommands, MODERATOR_DEFAULT_PERMISSIONS, type CommandRegistrar } from './commands.js';
+export { buttonRows, modalJson } from './components.js';
+export {
+  createInteractionRouter,
+  toCommandInvoked,
+  toComponentInvoked,
+  replyFor,
+  FULL_STOP_REPLY,
+  NOT_APPLIED_REPLY,
+  DRY_RUN_NOTE,
+  type InteractionRouterOptions,
+  type CommandInteractionLike,
+  type ComponentInteractionLike,
+  type CommandOptionLike,
+  type GuildMemberLike,
+} from './interactions.js';
 export { startReadyz, type ReadyzServer, type ReadinessCheck } from './readyz.js';

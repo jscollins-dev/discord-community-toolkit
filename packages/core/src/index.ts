@@ -66,6 +66,7 @@ export {
   readPortOf,
   killSwitchOf,
   type Clock,
+  type BotMessage,
   type DiscordPort,
   type Store,
   type ReadPort,

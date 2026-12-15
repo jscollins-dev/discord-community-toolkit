@@ -1,3 +1,4 @@
+import type { MessageButton } from './commands.js';
 import type { EffectKind } from './effects.js';
 import type { Snowflake } from './events.js';
 import type {
@@ -23,13 +24,33 @@ export interface Clock {
 
 export const systemClock: Clock = { now: () => new Date() };
 
-/** The Discord actions the executor may take. Implemented by an adapter, such as discord-node. */
+/** A message the bot posts in a staff channel: text and, optionally, buttons. Mentions never ping. */
+export interface BotMessage {
+  readonly content: string;
+  readonly buttons?: readonly MessageButton[];
+}
+
+/**
+ * The Discord actions the executor may take. Implemented by an adapter, such as discord-node. Every member and
+ * channel action carries the reason into Discord's audit log. A method throws when Discord refuses.
+ */
 export interface DiscordPort {
   deleteMessage(input: { guildId: Snowflake; channelId: Snowflake; messageId: Snowflake; reason: string }): Promise<void>;
   timeoutMember(input: { guildId: Snowflake; userId: Snowflake; durationMs: number; reason: string }): Promise<void>;
+  untimeoutMember(input: { guildId: Snowflake; userId: Snowflake; reason: string }): Promise<void>;
   kickMember(input: { guildId: Snowflake; userId: Snowflake; reason: string }): Promise<void>;
   banMember(input: { guildId: Snowflake; userId: Snowflake; deleteMessageSeconds: number; reason: string }): Promise<void>;
-  sendMessage(input: { channelId: Snowflake; content: string }): Promise<void>;
+  unbanMember(input: { guildId: Snowflake; userId: Snowflake; reason: string }): Promise<void>;
+  /** 0 turns slowmode off. */
+  setSlowmode(input: { guildId: Snowflake; channelId: Snowflake; seconds: number; reason: string }): Promise<void>;
+  /** Locked: @everyone may not send messages in the channel. Unlocked: that overwrite is removed. */
+  setChannelLock(input: { guildId: Snowflake; channelId: Snowflake; locked: boolean; reason: string }): Promise<void>;
+  /** A direct message. Throws when the member does not accept DMs from the bot. */
+  sendDirectMessage(input: { userId: Snowflake; content: string }): Promise<void>;
+  /** Posts to a channel and returns the new message's ID. */
+  sendMessage(input: { channelId: Snowflake } & BotMessage): Promise<{ messageId: Snowflake }>;
+  /** Replaces a bot message's text and buttons. */
+  editMessage(input: { channelId: Snowflake; messageId: Snowflake } & BotMessage): Promise<void>;
 }
 
 /**

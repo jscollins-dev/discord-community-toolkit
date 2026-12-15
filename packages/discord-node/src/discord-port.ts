@@ -1,8 +1,21 @@
 import type { DiscordPort } from '@dctk/core';
 import type { Client } from 'discord.js';
+import { buttonRows } from './components.js';
 
-/** DiscordPort backed by discord.js. Every member action carries the reason into Discord's audit log. */
+/** Nothing the bot posts pings anyone: no users, roles, @everyone or reply author. */
+const NO_MENTIONS = { parse: [], repliedUser: false } as const;
+
+/** What @everyone loses in a locked channel. Unlocking removes these overwrites again (back to inherit). */
+const LOCKED_PERMISSIONS = ['SendMessages', 'SendMessagesInThreads', 'CreatePublicThreads', 'CreatePrivateThreads'] as const;
+
+/** DiscordPort backed by discord.js. Every member and channel action carries the reason into Discord's audit log. */
 export function createDiscordJsPort(client: Client): DiscordPort {
+  const sendable = async (channelId: string) => {
+    const channel = await client.channels.fetch(channelId);
+    if (!channel?.isSendable()) throw new Error(`cannot send to channel ${channelId}`);
+    return channel;
+  };
+
   return {
     async deleteMessage({ channelId, messageId }) {
       const channel = await client.channels.fetch(channelId);
@@ -13,6 +26,10 @@ export function createDiscordJsPort(client: Client): DiscordPort {
       const guild = await client.guilds.fetch(guildId);
       await guild.members.edit(userId, { communicationDisabledUntil: new Date(Date.now() + durationMs), reason });
     },
+    async untimeoutMember({ guildId, userId, reason }) {
+      const guild = await client.guilds.fetch(guildId);
+      await guild.members.edit(userId, { communicationDisabledUntil: null, reason });
+    },
     async kickMember({ guildId, userId, reason }) {
       const guild = await client.guilds.fetch(guildId);
       await guild.members.kick(userId, reason);
@@ -21,10 +38,32 @@ export function createDiscordJsPort(client: Client): DiscordPort {
       const guild = await client.guilds.fetch(guildId);
       await guild.bans.create(userId, { reason, deleteMessageSeconds });
     },
-    async sendMessage({ channelId, content }) {
-      const channel = await client.channels.fetch(channelId);
-      if (!channel?.isSendable()) throw new Error(`cannot send to channel ${channelId}`);
-      await channel.send({ content, allowedMentions: { parse: [] } });
+    async unbanMember({ guildId, userId, reason }) {
+      const guild = await client.guilds.fetch(guildId);
+      await guild.bans.remove(userId, reason);
+    },
+    async setSlowmode({ guildId, channelId, seconds, reason }) {
+      const guild = await client.guilds.fetch(guildId);
+      await guild.channels.edit(channelId, { rateLimitPerUser: seconds, reason });
+    },
+    async setChannelLock({ guildId, channelId, locked, reason }) {
+      const guild = await client.guilds.fetch(guildId);
+      const channel = await guild.channels.fetch(channelId);
+      if (!channel || !('permissionOverwrites' in channel)) throw new Error(`channel ${channelId} has no permission overwrites`);
+      const overwrite = Object.fromEntries(LOCKED_PERMISSIONS.map((p) => [p, locked ? false : null]));
+      await channel.permissionOverwrites.edit(guild.roles.everyone, overwrite, { reason });
+    },
+    async sendDirectMessage({ userId, content }) {
+      await client.users.send(userId, { content, allowedMentions: NO_MENTIONS });
+    },
+    async sendMessage({ channelId, content, buttons }) {
+      const channel = await sendable(channelId);
+      const message = await channel.send({ content, components: buttonRows(buttons ?? []), allowedMentions: NO_MENTIONS });
+      return { messageId: message.id };
+    },
+    async editMessage({ channelId, messageId, content, buttons }) {
+      const channel = await sendable(channelId);
+      await channel.messages.edit(messageId, { content, components: buttonRows(buttons ?? []), allowedMentions: NO_MENTIONS });
     },
   };
 }
