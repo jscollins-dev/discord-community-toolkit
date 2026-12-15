@@ -1,14 +1,85 @@
-export type { Snowflake, MessageCreated, MemberJoined, CommunityEvent } from './events.js';
-export { isPunitive, type Effect, type EffectKind, type CaseAction } from './effects.js';
+export type {
+  Snowflake,
+  MessageCreated,
+  MemberJoined,
+  ActorFacts,
+  MemberFacts,
+  CommandOptionValue,
+  CommandInvoked,
+  ComponentInvoked,
+  CommunityEvent,
+} from './events.js';
+export {
+  componentCustomId,
+  parseComponentCustomId,
+  type CommandOptionType,
+  type CommandOptionSpec,
+  type SubcommandSpec,
+  type CommandAccess,
+  type CommandSpec,
+  type ButtonStyle,
+  type MessageButton,
+  type ModalFieldSpec,
+  type ComponentSpec,
+} from './commands.js';
+export { effectClass, isPunitive, type Effect, type EffectKind, type EffectOf, type EffectClass, type ModLogLine } from './effects.js';
+export {
+  CASE_TYPES,
+  REPORT_STATUSES,
+  type CaseType,
+  type CaseStatus,
+  type DmStatus,
+  type CaseMetadata,
+  type CaseFields,
+  type NewCase,
+  type EscalationCase,
+  type KillSwitchChange,
+  type KillSwitchResult,
+  type CaseRecord,
+  type NewCaseNote,
+  type ReportStatus,
+  type ReportFields,
+  type NewReport,
+  type ReportRecord,
+  type ReportIntakePolicy,
+  type ReportIntakeResult,
+  type ReportTransition,
+  type TransitionResult,
+} from './records.js';
 export {
   planEffects,
+  DRY_RUN_MARKER,
+  DRY_RUN_KEY_PREFIX,
+  KILL_SWITCH_STATES,
   type KillSwitchState,
   type ExecutionMode,
   type Origin,
   type SkipReason,
   type Plan,
   type PlanOptions,
+  type EffectStatus,
+  type EffectOutcome,
+  type OutcomeDetail,
 } from './policy.js';
-export { systemClock, type Clock, type DiscordPort, type Store, type NewCase } from './ports.js';
-export type { Handler, HandlerContext } from './handler.js';
-export { Permission, permissionsFor, type PermissionName, type Feature } from './permissions.js';
+export {
+  systemClock,
+  readPortOf,
+  killSwitchOf,
+  type Clock,
+  type DiscordPort,
+  type Store,
+  type ReadPort,
+  type ClaimOutcome,
+  type ClaimResult,
+  type UnfinishedClaim,
+} from './ports.js';
+export type {
+  Handler,
+  HandlerContext,
+  InteractionContext,
+  HandlerReply,
+  HandlerResult,
+  CommandHandler,
+  ComponentHandler,
+} from './handler.js';
+export { Permission, permissionsFor, type PermissionName, type Feature, type PermissionOptions } from './permissions.js';

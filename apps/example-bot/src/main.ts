@@ -7,7 +7,7 @@
  */
 import { evaluateMessage, type AutomodRule } from '@dctk/automod';
 import { exampleConfig } from '@dctk/config/examples';
-import { systemClock, type MessageCreated } from '@dctk/core';
+import { killSwitchOf, systemClock, type MessageCreated } from '@dctk/core';
 import { createMemoryStore } from '@dctk/core/testing';
 import { createDiscordJsPort, createExecutor, createGatewayClient, startReadyz } from '@dctk/discord-node';
 import { Events } from 'discord.js';
@@ -25,7 +25,8 @@ const gateway = createGatewayClient(config);
 const executor = createExecutor({
   discord: createDiscordJsPort(gateway.client),
   store,
-  mode: async () => ({ killSwitch: await store.getKillSwitch(config.guildId), dryRun: config.safety.dryRun }),
+  // A moderator's stored change wins; until there is one, the configured starting state applies.
+  mode: async () => ({ killSwitch: await killSwitchOf(store, config.guildId, config.safety.killSwitch), dryRun: config.safety.dryRun }),
 });
 
 gateway.client.on(Events.MessageCreate, (message) => {
