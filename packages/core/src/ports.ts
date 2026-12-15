@@ -16,6 +16,7 @@ import type {
   ReportIntakeResult,
   ReportRecord,
   ReportStatus,
+  RecordResult,
   ReportTransition,
   TransitionResult,
 } from './records.js';
@@ -124,6 +125,18 @@ export interface Store {
    *   UPDATE mod_cases SET metadata = jsonb_set(metadata, '{dm}', to_jsonb($3::text)) WHERE guild_id = $1 AND case_number = $2
    */
   setCaseDm(guildId: Snowflake, caseNumber: number, dm: DmStatus): Promise<void>;
+  /**
+   * What the record write that claimed this key decided (createCase, addCaseNote, submitReport, transitionReport,
+   * escalateReport, setReportIntakeMuted, setKillSwitch). undefined when no record write claimed it. Lets a replay
+   * act on the original result: an applied record satisfies its dependents, a refused one keeps them blocked.
+   * SQL: the result is a jsonb column on the claims row, written in the same transaction as the record.
+   */
+  recordResult(key: string): Promise<RecordResult | undefined>;
+  /**
+   * The case created under this key (by recordCase or escalateReport). SQL: SELECT ... FROM mod_cases WHERE
+   * idempotency_key = $1.
+   */
+  caseByKey(key: string): Promise<CaseRecord | undefined>;
   /** The newest case of one of these types on this channel, such as the last lock or unlock. Executor use. */
   latestChannelCase(guildId: Snowflake, channelId: Snowflake, types: readonly CaseType[]): Promise<CaseRecord | undefined>;
 

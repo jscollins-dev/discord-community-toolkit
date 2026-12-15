@@ -3,7 +3,7 @@ import { createMemoryStore, type MemoryStore } from '@dctk/core/testing';
 import type { Client } from 'discord.js';
 import { describe, expect, it } from 'vitest';
 import { createDiscordJsPort } from './discord-port.js';
-import { createExecutor } from './executor.js';
+import { createExecutor, type ReportQueueRenderer } from './executor.js';
 
 const G = '100000000000000001';
 const MOD_LOG = '100000000000000002';
@@ -51,16 +51,23 @@ function fakeDiscord(failing: readonly string[] = []) {
 
 const mode = (m: Partial<ExecutionMode> = {}) => async (): Promise<ExecutionMode> => ({ killSwitch: 'normal', dryRun: false, ...m });
 
-function setup(opts: { failing?: readonly string[]; mode?: Partial<ExecutionMode>; store?: MemoryStore; queue?: boolean } = {}) {
+/** Cards show the stored report: its ID, duplicate count and status, with a Claim button while it is open. */
+const renderer: ReportQueueRenderer = {
+  channelId: QUEUE,
+  render: (r) => ({
+    content: `Report ${r.reportId} (+${r.duplicateCount}) ${r.status}`,
+    buttons: r.status === 'open' ? [{ customId: `report.claim:${r.reportId}`, label: 'Claim', style: 'primary' }] : [],
+  }),
+};
+
+function setup(opts: { failing?: readonly string[]; mode?: Partial<ExecutionMode>; store?: MemoryStore } = {}) {
   const store = opts.store ?? createMemoryStore();
   const { discord, calls } = fakeDiscord(opts.failing);
   const executor = createExecutor({
     discord,
     store,
     mode: mode(opts.mode),
-    ...(opts.queue
-      ? { reportQueue: { channelId: QUEUE, render: (r) => ({ content: `Report ${r.reportId} (+${r.duplicateCount})`, buttons: [] }) } }
-      : {}),
+    reportQueue: renderer,
   });
   return { executor, store, calls, methods: () => calls.map((c) => c.method) };
 }
@@ -214,7 +221,7 @@ describe('executor: reports', () => {
   });
 
   it('folds a duplicate: no new queue item, the original one is re-rendered with the count', async () => {
-    const { executor, calls } = setup({ queue: true });
+    const { executor, calls } = setup();
     await executor.execute([submit('r1', '301'), post('r1')], 'manual');
     const result = await executor.execute([submit('r2', '302'), post('r2')], 'manual');
     expect(result.outcomes.map((o) => [o.effect.kind, o.status])).toEqual([
@@ -223,7 +230,7 @@ describe('executor: reports', () => {
     ]);
     expect(result.outcomes[0]?.detail).toEqual({ result: 'folded', into: 'r1' });
     expect(calls.map((c) => c.method)).toEqual(['sendMessage', 'editMessage']);
-    expect(calls[1]?.input).toMatchObject({ channelId: QUEUE, messageId: '700', content: 'Report r1 (+1)' });
+    expect(calls[1]?.input).toMatchObject({ channelId: QUEUE, messageId: '700', content: 'Report r1 (+1) open' });
   });
 
   it('refuses a report inside the cooldown and posts nothing', async () => {
@@ -241,7 +248,7 @@ describe('executor: reports', () => {
     const update: Effect = { kind: 'updateReportQueueItem', idempotencyKey: 'c1:queue', reason: 'claim', dependsOn: 'c1', guildId: G, reportId: 'r1', channelId: QUEUE, text: 'Claimed' };
     const first = await executor.execute([claim('c1'), update], 'manual');
     expect(first.outcomes.map((o) => o.status)).toEqual(['applied', 'applied']);
-    expect(calls.at(-1)).toEqual({ method: 'editMessage', input: expect.objectContaining({ messageId: '700', content: 'Claimed' }) });
+    expect(calls.at(-1)).toEqual({ method: 'editMessage', input: expect.objectContaining({ messageId: '700', content: 'Report r1 (+0) claimed', buttons: [] }) });
     expect((await store.getReport(G, 'r1'))?.claimedBy).toBe(MOD);
 
     const late = await executor.execute([claim('c2'), { ...update, idempotencyKey: 'c2:queue', dependsOn: 'c2' }], 'manual');
@@ -332,10 +339,10 @@ describe('executor: queue cards from committed state', () => {
   ];
 
   it('renders posts and edits from the stored report, not the planned text', async () => {
-    const { executor, calls } = setup({ queue: true });
+    const { executor, calls } = setup();
     await executor.execute(submitAndPost('r1'), 'manual');
     await executor.execute(move('c1', ['open'], 'claimed'), 'manual');
-    expect(calls.map((c) => c.input['content'])).toEqual(['Report r1 (+0)', 'Report r1 (+0)']);
+    expect(calls.map((c) => c.input['content'])).toEqual(['Report r1 (+0) open', 'Report r1 (+0) claimed']);
     expect(calls[1]?.input).toMatchObject({ messageId: '700', buttons: [] });
   });
 
@@ -375,9 +382,9 @@ describe('executor: queue cards from committed state', () => {
   });
 
   it('keeps the dry-run marker on rendered cards', async () => {
-    const { executor, calls } = setup({ queue: true, mode: { dryRun: true } });
+    const { executor, calls } = setup({ mode: { dryRun: true } });
     await executor.execute(submitAndPost('r1'), 'manual');
-    expect(calls[0]?.input['content']).toBe('[DRY RUN] Report r1 (+0)');
+    expect(calls[0]?.input['content']).toBe('[DRY RUN] Report r1 (+0) open');
   });
 });
 
@@ -394,7 +401,7 @@ describe('executor: kill switch set while a batch runs', () => {
         killSwitch = 'full-stop';
       },
     };
-    const executor = createExecutor({ discord: slowDm, store, mode: async () => ({ killSwitch, dryRun: false }) });
+    const executor = createExecutor({ reportQueue: renderer, discord: slowDm, store, mode: async () => ({ killSwitch, dryRun: false }) });
     const result = await executor.execute([dm, ban, banCase], 'manual');
     expect(result.outcomes.map((o) => [o.effect.kind, o.status, o.why])).toEqual([
       ['notifyUser', 'applied', undefined],
@@ -452,7 +459,7 @@ describe('executor: dry-run, failures and replay', () => {
       },
     }) as Store;
     const { discord, calls } = fakeDiscord();
-    const executor = createExecutor({ discord, store: flaky, mode: mode() });
+    const executor = createExecutor({ reportQueue: renderer, discord, store: flaky, mode: mode() });
     const first = await executor.execute([ban, banCase], 'manual');
     expect(first.outcomes.map((o) => o.status)).toEqual(['applied', 'failed']);
     expect(store.cases()).toEqual([]);
@@ -541,5 +548,264 @@ describe('createDiscordJsPort', () => {
     expect(sent[0]).toMatchObject({ components: [{ type: 1, components: [{ type: 2, custom_id: 'report.claim:1', style: 1 }] }] });
     expect(sent[1]).toMatchObject({ components: [] });
     expect(sent[2]).toMatchObject({ content: '**Crescent Test**\nhi' });
+  });
+});
+
+// -------------------------------------------------------------------------------------------------------------
+// Fix round 2
+
+/** A Store whose methods can be wrapped per test. */
+function wrapStore(store: MemoryStore, overrides: Partial<Store>): Store {
+  return Object.assign(Object.create(null) as object, store, overrides) as Store;
+}
+
+describe('executor: live kill switch (round 2)', () => {
+  it('does not dispatch a ban when full-stop takes effect during its claim', async () => {
+    const store = createMemoryStore();
+    let killSwitch: ExecutionMode['killSwitch'] = 'normal';
+    const flipping = wrapStore(store, {
+      async claimEffect(key, kind) {
+        const result = await store.claimEffect(key, kind);
+        if (kind === 'banMember') killSwitch = 'full-stop'; // another moderator, while the claim was in flight
+        return result;
+      },
+    });
+    const { discord, calls } = fakeDiscord();
+    const executor = createExecutor({ reportQueue: renderer, discord, store: flipping, mode: async () => ({ killSwitch, dryRun: false }) });
+    const result = await executor.execute([ban, banCase], 'manual');
+    expect(result.outcomes.map((o) => [o.effect.kind, o.status, o.why])).toEqual([
+      ['banMember', 'skipped', 'full-stop'],
+      ['recordCase', 'skipped', 'dependency-skipped'],
+    ]);
+    expect(calls).toEqual([]);
+    expect(store.cases()).toEqual([]);
+  });
+
+  it('still records the case and its mod-log line for a ban already taken, but starts nothing new', async () => {
+    const store = createMemoryStore();
+    const { discord, calls } = fakeDiscord();
+    let killSwitch: ExecutionMode['killSwitch'] = 'normal';
+    const banThenStop: DiscordPort = {
+      ...discord,
+      async banMember(input) {
+        await discord.banMember(input);
+        killSwitch = 'full-stop';
+      },
+    };
+    const note: Effect = { kind: 'sendModLog', idempotencyKey: k('extra'), reason: 'raid', guildId: G, channelId: MOD_LOG, text: 'extra post' };
+    const executor = createExecutor({ reportQueue: renderer, discord: banThenStop, store, mode: async () => ({ killSwitch, dryRun: false }) });
+    const result = await executor.execute([ban, banCase, note], 'manual');
+    expect(result.outcomes.map((o) => [o.effect.kind, o.status, o.why])).toEqual([
+      ['banMember', 'applied', undefined],
+      ['recordCase', 'applied', undefined],
+      ['sendModLog', 'skipped', 'full-stop'],
+    ]);
+    expect(calls.map((c) => c.method)).toEqual(['banMember', 'sendMessage']);
+    expect(store.cases()).toHaveLength(1);
+  });
+});
+
+describe('executor: channel locks (round 2)', () => {
+  /** A channel whose @everyone overwrite really changes, with a slow lock call. */
+  function statefulChannel() {
+    let state: Record<string, 'allow' | 'deny' | 'inherit'> = { SendMessages: 'deny', SendMessagesInThreads: 'inherit', CreatePublicThreads: 'inherit', CreatePrivateThreads: 'allow' };
+    const { discord } = fakeDiscord();
+    const port: DiscordPort = {
+      ...discord,
+      async setChannelLock(input) {
+        const before = { ...state } as never;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        state = input.locked
+          ? { SendMessages: 'deny', SendMessagesInThreads: 'deny', CreatePublicThreads: 'deny', CreatePrivateThreads: 'deny' }
+          : { ...input.restore };
+        return before;
+      },
+    };
+    return { port, state: () => state };
+  }
+  const lock = (key: string, locked: boolean): Effect => ({ kind: 'setChannelLock', idempotencyKey: key, reason: 'raid', guildId: G, channelId: CHANNEL, locked });
+  const lockCase = (key: string, type: 'lock' | 'unlock'): Effect => ({
+    kind: 'recordCase',
+    idempotencyKey: `${key}:case`,
+    reason: 'raid',
+    dependsOn: key,
+    case: caseFields(type, { targetUserId: null, channelId: CHANNEL }),
+    modLog: { channelId: MOD_LOG, summary: type },
+  });
+
+  it('serializes concurrent locks, so the second keeps the original state and one unlock restores it', async () => {
+    const store = createMemoryStore();
+    const channel = statefulChannel();
+    const executor = createExecutor({ reportQueue: renderer, discord: channel.port, store, mode: mode() });
+    await Promise.all([executor.execute([lock('l1', true), lockCase('l1', 'lock')], 'manual'), executor.execute([lock('l2', true), lockCase('l2', 'lock')], 'manual')]);
+    expect(store.cases().map((c) => c.metadata['lockReplaced.CreatePrivateThreads'])).toEqual(['allow', 'allow']);
+    await executor.execute([lock('u1', false), lockCase('u1', 'unlock')], 'manual');
+    expect(channel.state()).toEqual({ SendMessages: 'deny', SendMessagesInThreads: 'inherit', CreatePublicThreads: 'inherit', CreatePrivateThreads: 'allow' });
+  });
+
+  it('can still unlock in the same process when the lock case failed to save', async () => {
+    const store = createMemoryStore();
+    let failCase = true;
+    const flaky = wrapStore(store, {
+      async createCase(key, input) {
+        if (failCase) {
+          failCase = false;
+          throw new Error('connection reset');
+        }
+        return store.createCase(key, input);
+      },
+    });
+    const channel = statefulChannel();
+    const executor = createExecutor({ reportQueue: renderer, discord: channel.port, store: flaky, mode: mode() });
+    await executor.execute([lock('l1', true), lockCase('l1', 'lock')], 'manual');
+    expect(store.cases()).toEqual([]);
+    const unlock = await executor.execute([lock('u1', false), lockCase('u1', 'unlock')], 'manual');
+    expect(unlock.outcomes[0]?.status).toBe('applied');
+    expect(channel.state()['CreatePrivateThreads']).toBe('allow');
+  });
+});
+
+describe('executor: warn DM recorded on its case (round 2)', () => {
+  const warnCase: Effect = {
+    kind: 'recordCase',
+    idempotencyKey: k('warn-case'),
+    reason: 'spam',
+    dmKey: k('warn-dm'),
+    case: caseFields('warn'),
+    modLog: { channelId: MOD_LOG, summary: 'Warn' },
+  };
+  const warnDm: Effect = { kind: 'notifyUser', idempotencyKey: k('warn-dm'), reason: 'spam', dependsOn: k('warn-case'), guildId: G, userId: TARGET, text: 'Warning' };
+
+  it('case saved, full-stop stops the DM, resume, replay: the DM is sent and the case says sent', async () => {
+    const store = createMemoryStore();
+    let killSwitch: ExecutionMode['killSwitch'] = 'normal';
+    const { discord, calls } = fakeDiscord();
+    const stopAfterPost: DiscordPort = {
+      ...discord,
+      async sendMessage(input) {
+        const result = await discord.sendMessage(input);
+        killSwitch = 'full-stop'; // set while the warn's mod-log line was being posted
+        return result;
+      },
+    };
+    const executor = createExecutor({ reportQueue: renderer, discord: stopAfterPost, store, mode: async () => ({ killSwitch, dryRun: false }) });
+    const first = await executor.execute([warnCase, warnDm], 'manual');
+    expect(first.outcomes.map((o) => [o.status, o.why])).toEqual([
+      ['applied', undefined],
+      ['skipped', 'full-stop'],
+    ]);
+    expect(store.cases()[0]?.metadata).toEqual({ dm: 'skipped' });
+
+    killSwitch = 'normal';
+    const replay = await executor.execute([warnCase, warnDm], 'manual');
+    expect(replay.outcomes.map((o) => o.status)).toEqual(['duplicate', 'applied']);
+    expect(calls.filter((c) => c.method === 'sendDirectMessage')).toHaveLength(1);
+    expect(store.cases()[0]?.metadata).toEqual({ dm: 'sent' });
+  });
+
+  it('retries a failed dm write on replay without sending the DM again', async () => {
+    const store = createMemoryStore();
+    let failDmWrite = true;
+    const flaky = wrapStore(store, {
+      async setCaseDm(guildId, caseNumber, dm) {
+        if (failDmWrite) {
+          failDmWrite = false;
+          throw new Error('connection reset');
+        }
+        return store.setCaseDm(guildId, caseNumber, dm);
+      },
+    });
+    const { discord, calls } = fakeDiscord();
+    const executor = createExecutor({ reportQueue: renderer, discord, store: flaky, mode: mode() });
+    const first = await executor.execute([warnCase, warnDm], 'manual');
+    expect(first.outcomes[1]).toMatchObject({ status: 'applied', error: expect.any(Error) });
+    expect(store.cases()[0]?.metadata).toEqual({ dm: 'skipped' });
+    await executor.execute([warnCase, warnDm], 'manual');
+    expect(calls.filter((c) => c.method === 'sendDirectMessage')).toHaveLength(1);
+    expect(store.cases()[0]?.metadata).toEqual({ dm: 'sent' });
+  });
+});
+
+describe('executor: replays return the original record result (round 2)', () => {
+  const submit: Effect = {
+    kind: 'submitReport',
+    idempotencyKey: 'r1:submit',
+    reason: 'spam',
+    report: { reportId: 'r1', guildId: G, reporterId: '301', reportedUserId: TARGET, messageLink: null },
+    policy: { cooldownSeconds: 300, duplicateWindowSeconds: 3600 },
+  };
+  const post: Effect = { kind: 'postReportQueueItem', idempotencyKey: 'r1:queue', reason: 'report', dependsOn: 'r1:submit', guildId: G, reportId: 'r1', channelId: QUEUE, text: 'planned' };
+
+  it('posts the card on replay when intake committed but the card claim failed', async () => {
+    const store = createMemoryStore();
+    let failClaim = true;
+    const flaky = wrapStore(store, {
+      async claimEffect(key, kind) {
+        if (failClaim && kind === 'postReportQueueItem') {
+          failClaim = false;
+          throw new Error('connection reset');
+        }
+        return store.claimEffect(key, kind);
+      },
+    });
+    const { discord, calls } = fakeDiscord();
+    const executor = createExecutor({ reportQueue: renderer, discord, store: flaky, mode: mode() });
+    const first = await executor.execute([submit, post], 'manual');
+    expect(first.outcomes.map((o) => o.status)).toEqual(['applied', 'failed']);
+    const replay = await executor.execute([submit, post], 'manual');
+    expect(replay.outcomes.map((o) => [o.status, o.alreadyApplied])).toEqual([
+      ['duplicate', true],
+      ['applied', undefined],
+    ]);
+    expect(calls.map((c) => c.method)).toEqual(['sendMessage']);
+    expect((await store.getReport(G, 'r1'))?.queueMessageId).toBe('700');
+  });
+
+  it('keeps a refused intake refused on replay, with its reason', async () => {
+    const store = createMemoryStore();
+    const { executor } = setup({ store });
+    await store.setReportIntakeMuted('m', { guildId: G, userId: '301', muted: true, actorId: MOD, reason: 'abuse' });
+    await executor.execute([submit, post], 'manual');
+    const replay = await executor.execute([submit, post], 'manual');
+    expect(replay.outcomes.map((o) => o.status)).toEqual(['duplicate', 'skipped']);
+    expect(replay.outcomes[0]).toMatchObject({ alreadyApplied: false, detail: { result: 'muted' } });
+  });
+
+  it('writes the case of a kill-switch resume on replay when its first insert failed', async () => {
+    const store = createMemoryStore();
+    let failCase = true;
+    const flaky = wrapStore(store, {
+      async createCase(key, input) {
+        if (failCase) {
+          failCase = false;
+          throw new Error('connection reset');
+        }
+        return store.createCase(key, input);
+      },
+    });
+    const resume: Effect = { kind: 'setKillSwitch', idempotencyKey: 'ks', reason: 'over', guildId: G, from: 'full-stop', state: 'normal', configured: 'full-stop', actorId: MOD };
+    const resumeCase: Effect = {
+      kind: 'recordCase',
+      idempotencyKey: 'ks:case',
+      reason: 'over',
+      dependsOn: 'ks',
+      case: caseFields('killswitch', { targetUserId: null }),
+      modLog: { channelId: MOD_LOG, summary: 'Kill switch: normal' },
+    };
+    const { discord } = fakeDiscord();
+    const executor = createExecutor({ reportQueue: renderer, discord, store: flaky, mode: mode({ killSwitch: 'full-stop' }) });
+    const first = await executor.execute([resume, resumeCase], 'manual');
+    expect(first.outcomes.map((o) => o.status)).toEqual(['applied', 'failed']);
+    const replay = await createExecutor({ reportQueue: renderer, discord, store: flaky, mode: mode() }).execute([resume, resumeCase], 'manual');
+    expect(replay.outcomes.map((o) => o.status)).toEqual(['duplicate', 'applied']);
+    expect(store.cases()).toHaveLength(1);
+  });
+
+  it('posts nothing for a missing report and fails with a safe error name', async () => {
+    const { executor, calls } = setup();
+    const update: Effect = { kind: 'updateReportQueueItem', idempotencyKey: 'x:card', reason: 'r', guildId: G, reportId: 'missing', channelId: QUEUE, text: 'planned text' };
+    const result = await executor.execute([update], 'manual');
+    expect(result.outcomes[0]).toMatchObject({ status: 'failed', error: { name: 'ReportNotFound' } });
+    expect(calls).toEqual([]);
   });
 });

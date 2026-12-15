@@ -6,6 +6,7 @@ import type { Executor } from './executor.js';
 import { toMemberJoined, toMessageCreated } from './gateway-events.js';
 import {
   createInteractionRouter,
+  discordMemberLookup,
   DRY_RUN_NOTE,
   ERROR_REPLY,
   FULL_STOP_REPLY,
@@ -34,21 +35,25 @@ const member = (id: string, rawRoles: string[], cachedRoles: string[] = rawRoles
   roles: { cache: new Map([GUILD, ...cachedRoles].map((r) => [r, {}])), highest: { position: 0 } },
 });
 
-const positions: Record<string, number> = { [MOD_ROLE]: 20, [LOW_ROLE]: 3 };
+const positions: Record<string, number | undefined> = { [MOD_ROLE]: 20, [LOW_ROLE]: 3 };
 
-/** A lookup over fixed data: members by user ID (null = not in the guild; absent = lookup failed). */
-function lookup(members: Record<string, string[] | null>, bot: number | null = 10): MemberLookup {
+const BOT_ROLE = '400000000000000009';
+positions[BOT_ROLE] = 10;
+
+/**
+ * A lookup over fixed data: members by user ID (null = not in the guild; absent = lookup failed). The bot holds
+ * BOT_ROLE (position 10) unless `bot` is null (unknown).
+ */
+function lookup(members: Record<string, string[] | null>, bot: string[] | null = [BOT_ROLE]): MemberLookup {
+  const all: Record<string, string[] | null> = { ...members, ...(bot ? { [BOT]: bot } : {}) };
   return {
     async member(userId) {
-      if (!(userId in members)) return undefined;
-      const roles = members[userId];
+      if (!(userId in all)) return undefined;
+      const roles = all[userId];
       return roles === null || roles === undefined ? { inGuild: false } : { inGuild: true, roleIds: roles };
     },
-    async rolePosition(roleId) {
-      return positions[roleId];
-    },
-    async botHighestRolePosition() {
-      return bot ?? undefined;
+    async rolePositions(roleIds) {
+      return new Map(roleIds.flatMap((id) => (positions[id] === undefined ? [] : [[id, positions[id]] as const])));
     },
   };
 }
@@ -422,5 +427,104 @@ describe('safeError', () => {
     expect(safeError('dm', error)).toEqual({ operation: 'dm', name: 'DiscordAPIError', code: 50007, status: 403 });
     expect(safeError('x', 'a string with private text')).toEqual({ operation: 'x', name: 'UnknownError' });
     expect(safeError('x', Object.assign(new Error('m'), { name: 'weird name with spaces', code: 'not safe: text' }))).toEqual({ operation: 'x', name: 'Error' });
+  });
+});
+
+// -------------------------------------------------------------------------------------------------------------
+// Fix round 2
+
+describe('hierarchy facts from one role snapshot (round 2)', () => {
+  it('ranks target and bot from the same snapshot, taken after the role fetch', async () => {
+    // Before the fetch the cache knows the target's role at a stale position and not the bot's role at all.
+    const SHARED = '400000000000000020';
+    const cache = new Map<string, { position: number }>([[SHARED, { position: 5 }]]);
+    const fetchAll = async () => {
+      cache.set(SHARED, { position: 12 });
+      cache.set(BOT_ROLE, { position: 12 });
+      return cache;
+    };
+    const rest = new Map<string, string[]>([
+      [`/guilds/${GUILD}/members/300000000000000004`, [SHARED]],
+      [`/guilds/${GUILD}/members/${BOT}`, [BOT_ROLE]],
+    ]);
+    const interaction = {
+      ...base(),
+      commandName: 'warn',
+      options: { data: [userOption('user', '300000000000000004')] },
+      guild: { id: GUILD, ownerId: OWNER, roles: { cache, fetch: fetchAll } },
+      client: { user: { id: BOT }, rest: { get: async (route: string) => ({ roles: rest.get(route) }) } },
+    };
+    const event = await toCommandInvoked(interaction, discordMemberLookup(interaction as never));
+    expect(event.botHighestRolePosition).toBe(12);
+    expect(event.members['user']).toMatchObject({ highestRolePosition: 12, inGuild: true });
+    expect(event.members['user']?.incomplete).toBeUndefined();
+  });
+
+  it('gives a target sharing the bot top role the same rank, so >= refuses', async () => {
+    const interaction: CommandInteractionLike = { ...base(), commandName: 'warn', options: { data: [userOption('user', '300000000000000004')] } };
+    const event = await toCommandInvoked(interaction, lookup({ '300000000000000004': [BOT_ROLE] }));
+    expect(event.members['user']?.highestRolePosition).toBe(event.botHighestRolePosition);
+  });
+
+  it('treats the bot as rank 0 when its own member cannot be read', async () => {
+    const interaction: CommandInteractionLike = { ...base(), commandName: 'warn', options: { data: [userOption('user', '300000000000000004')] } };
+    const event = await toCommandInvoked(interaction, lookup({ '300000000000000004': [LOW_ROLE] }, null));
+    expect(event.botHighestRolePosition).toBe(0);
+  });
+});
+
+describe('replies on replay and partial failure (round 2)', () => {
+  const caseFieldsFor = { guildId: GUILD, type: 'ban' as const, targetUserId: '3', actorId: MOD, ruleId: null, channelId: null, messageLink: null, expiresAt: null, metadata: {} };
+  const banEffect: Effect = { kind: 'banMember', idempotencyKey: 'i:ban', reason: 'r', guildId: GUILD, userId: '3', deleteMessageSeconds: 0 };
+  const banCase: Effect = { kind: 'recordCase', idempotencyKey: 'i:case', reason: 'r', dependsOn: 'i:ban', case: caseFieldsFor, modLog: { channelId: '2', summary: 's' } };
+
+  it('says not applied when a replayed ban had failed the first time', async () => {
+    const { router } = setup(
+      [
+        { effect: banEffect, status: 'duplicate', alreadyApplied: false },
+        { effect: banCase, status: 'skipped', why: 'dependency-skipped' },
+      ],
+      async () => ({ effects: [banEffect, banCase], reply: { content: 'Banned.', ephemeral: false } }),
+    );
+    const { interaction, calls } = fakeInteraction('command', { commandName: 'untimeout' });
+    await router(interaction);
+    expect(calls).toEqual([DEFER, edit(NOT_APPLIED_REPLY)]);
+  });
+
+  it('answers a replay as its first run did when it had succeeded', async () => {
+    const { router } = setup(
+      [
+        { effect: banEffect, status: 'duplicate', alreadyApplied: true },
+        { effect: banCase, status: 'duplicate', alreadyApplied: true, detail: { caseNumber: 4 } },
+      ],
+      async () => ({ effects: [banEffect, banCase], reply: { content: 'Banned.', ephemeral: true } }),
+    );
+    const { interaction, calls } = fakeInteraction('command', { commandName: 'untimeout' });
+    await router(interaction);
+    expect(calls).toEqual([DEFER, edit('Banned.')]);
+  });
+
+  it('names the saved case when the escalation mod-log post and the queue update both failed', async () => {
+    const escalate: Effect = {
+      kind: 'escalateReport',
+      idempotencyKey: 'i:esc',
+      reason: 'r',
+      guildId: GUILD,
+      reportId: 'r1',
+      from: ['open'],
+      case: { type: 'report-escalation', targetUserId: '3', actorId: MOD, ruleId: null, channelId: null, messageLink: null, expiresAt: null, metadata: {} },
+      modLog: { channelId: '2', summary: 's' },
+    };
+    const card: Effect = { kind: 'updateReportQueueItem', idempotencyKey: 'i:card', reason: 'r', dependsOn: 'i:esc', guildId: GUILD, reportId: 'r1', channelId: '5', text: 't' };
+    const { router } = setup(
+      [
+        { effect: escalate, status: 'applied', detail: { result: 'applied', caseNumber: 9 }, error: new Error('Missing Access') },
+        { effect: card, status: 'failed', error: new Error('Missing Access') },
+      ],
+      async () => ({ effects: [escalate, card], reply: { content: 'Escalated.', ephemeral: true } }),
+    );
+    const { interaction, calls } = fakeInteraction('command', { commandName: 'untimeout' });
+    await router(interaction);
+    expect(calls).toEqual([DEFER, edit(`${NOT_APPLIED_REPLY}\nSaved as case #9.`)]);
   });
 });

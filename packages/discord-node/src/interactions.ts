@@ -75,8 +75,11 @@ export interface ComponentInteractionLike extends InteractionBaseLike {
 export interface MemberLookup {
   /** The member's roles as Discord holds them now, or not a member. */
   member(userId: string): Promise<{ readonly inGuild: false } | { readonly inGuild: true; readonly roleIds: readonly string[] } | undefined>;
-  rolePosition(roleId: string): Promise<number | undefined>;
-  botHighestRolePosition(): Promise<number | undefined>;
+  /**
+   * Positions of these roles, all read from one snapshot of the guild's roles taken after any fetch (so the target's
+   * and the bot's ranks always come from the same role list). A role still unknown is absent from the map.
+   */
+  rolePositions(roleIds: readonly string[]): Promise<ReadonlyMap<string, number>>;
 }
 
 /** MemberLookup over discord.js: the member from the REST API (not the cache), role positions from the guild. */
@@ -93,15 +96,14 @@ export function discordMemberLookup(interaction: ChatInputCommandInteraction<'ca
         return undefined;
       }
     },
-    async rolePosition(roleId) {
-      const cached = guild.roles.cache.get(roleId);
-      if (cached) return cached.position;
-      const fetched = await guild.roles.fetch(roleId).catch(() => null);
-      return fetched?.position;
-    },
-    async botHighestRolePosition() {
-      const me = guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
-      return me?.roles.highest.position;
+    async rolePositions(roleIds) {
+      // Fetch first (every role, when any is missing), then read all positions at once: no await in between.
+      if (roleIds.some((id) => !guild.roles.cache.has(id))) await guild.roles.fetch().catch(() => undefined);
+      const snapshot = guild.roles.cache;
+      return new Map(roleIds.flatMap((id) => {
+        const role = snapshot.get(id);
+        return role ? [[id, role.position] as const] : [];
+      }));
     },
   };
 }
@@ -132,21 +134,12 @@ function unknownFacts(userId: string, roleIds: readonly string[], isBot: boolean
   return { userId, roleIds, highestRolePosition: Number.MAX_SAFE_INTEGER, isBot, inGuild: true, incomplete: true };
 }
 
-async function memberFacts(option: CommandOptionLike, guildId: string, lookup: MemberLookup): Promise<MemberFacts> {
-  const userId = option.user?.id ?? String(option.value);
-  const isBot = option.user?.bot ?? false;
-  const member = await lookup.member(userId).catch(() => undefined);
-  if (!member || !option.user) return unknownFacts(userId, member?.inGuild ? member.roleIds : [], isBot);
-  if (!member.inGuild) return { userId, roleIds: [], highestRolePosition: 0, isBot, inGuild: false };
-  const roleIds = [...new Set(member.roleIds)].filter((id) => id !== guildId);
-  const positions = await Promise.all(roleIds.map((id) => lookup.rolePosition(id).catch(() => undefined)));
-  if (positions.some((p) => p === undefined)) return unknownFacts(userId, roleIds, isBot);
-  return { userId, roleIds, highestRolePosition: Math.max(0, ...(positions as number[])), isBot, inGuild: true };
-}
+type Membership = Awaited<ReturnType<MemberLookup['member']>>;
 
 /**
- * A chat-input interaction as a command.invoked event. Every user option gets fresh member facts; anything the
- * lookup cannot confirm marks those facts incomplete (fail closed).
+ * A chat-input interaction as a command.invoked event. Every member is read fresh first (each user option's target
+ * and the bot), then every rank comes from one role snapshot. Anything still unknown fails closed: the target's
+ * facts are incomplete with the highest possible position, and an unknown bot rank is 0.
  */
 export async function toCommandInvoked(interaction: CommandInteractionLike, lookup: MemberLookup): Promise<CommandInvoked> {
   let subcommand: string | undefined;
@@ -157,16 +150,45 @@ export async function toCommandInvoked(interaction: CommandInteractionLike, look
     data = sub.options ?? [];
   }
   const options: Record<string, CommandOptionValue> = {};
-  const members: Record<string, MemberFacts> = {};
+  const userOptions: CommandOptionLike[] = [];
   for (const option of data) {
     if (option.value === undefined) continue;
     options[option.name] = option.value;
-    if (option.type === ApplicationCommandOptionType.User) members[option.name] = await memberFacts(option, interaction.guildId, lookup);
+    if (option.type === ApplicationCommandOptionType.User) userOptions.push(option);
   }
+
+  const guildId = interaction.guildId;
+  const read = (userId: string): Promise<Membership> => lookup.member(userId).catch(() => undefined);
+  const [bot, ...targets] = await Promise.all([read(interaction.client.user.id), ...userOptions.map((o) => read(o.user?.id ?? String(o.value)))]);
+  const rolesOf = (m: Membership): string[] => (m?.inGuild ? [...new Set(m.roleIds)].filter((id) => id !== guildId) : []);
+  const allRoles = [...new Set([...rolesOf(bot), ...targets.flatMap(rolesOf)])];
+  const positions = allRoles.length === 0 ? new Map<string, number>() : await lookup.rolePositions(allRoles).catch(() => new Map<string, number>());
+  /** Highest position of these roles, or undefined if any is not in the snapshot. */
+  const rank = (roleIds: readonly string[]): number | undefined => {
+    const known = roleIds.map((id) => positions.get(id));
+    return known.some((p) => p === undefined) ? undefined : Math.max(0, ...(known as number[]));
+  };
+
+  const members: Record<string, MemberFacts> = {};
+  userOptions.forEach((option, i) => {
+    const userId = option.user?.id ?? String(option.value);
+    const isBot = option.user?.bot ?? false;
+    const membership = targets[i];
+    const roleIds = rolesOf(membership);
+    const position = rank(roleIds);
+    if (!membership || !option.user || (membership.inGuild && position === undefined)) {
+      members[option.name] = unknownFacts(userId, roleIds, isBot);
+    } else if (!membership.inGuild) {
+      members[option.name] = { userId, roleIds: [], highestRolePosition: 0, isBot, inGuild: false };
+    } else {
+      members[option.name] = { userId, roleIds, highestRolePosition: position ?? Number.MAX_SAFE_INTEGER, isBot, inGuild: true };
+    }
+  });
+
   return {
     kind: 'command.invoked',
     interactionId: interaction.id,
-    guildId: interaction.guildId,
+    guildId,
     channelId: interaction.channelId ?? '',
     commandName: interaction.commandName,
     ...(subcommand !== undefined ? { subcommand } : {}),
@@ -175,7 +197,7 @@ export async function toCommandInvoked(interaction: CommandInteractionLike, look
     guildOwnerId: interaction.guild.ownerId,
     botUserId: interaction.client.user.id,
     // Unknown: 0, so every hierarchy check refuses rather than allows.
-    botHighestRolePosition: (await lookup.botHighestRolePosition().catch(() => undefined)) ?? 0,
+    botHighestRolePosition: bot?.inGuild ? (rank(rolesOf(bot)) ?? 0) : 0,
     members,
     createdAt: interaction.createdAt,
   };
@@ -227,40 +249,51 @@ function refusalReply(outcome: EffectOutcome): string | undefined {
   }
 }
 
-/** The case number of a record that was saved but whose mod-log post failed. */
-function unpostedCase(outcome: EffectOutcome): number | undefined {
-  if (outcome.status !== 'applied' || outcome.error === undefined) return undefined;
-  if (outcome.effect.kind !== 'recordCase' && outcome.effect.kind !== 'escalateReport') return undefined;
+const CASE_KINDS: ReadonlySet<string> = new Set(['recordCase', 'escalateReport']);
+
+function caseNumberIn(outcome: EffectOutcome): number | undefined {
   const detail = outcome.detail;
   return detail && 'caseNumber' in detail && typeof detail.caseNumber === 'number' ? detail.caseNumber : undefined;
 }
 
+/** A refusal: refused now, or a replay whose first run was refused (its stored result says why). */
+function isRefusal(o: EffectOutcome): boolean {
+  return o.status === 'refused' || (o.status === 'duplicate' && !o.alreadyApplied && o.detail !== undefined);
+}
+
+/** Did not happen: failed, skipped (other than by dry-run), or a replay of a run that failed or never finished. */
+function notApplied(o: EffectOutcome, refusalExplains: boolean): boolean {
+  if (o.status === 'failed') return true;
+  if (o.status === 'skipped') return o.why !== 'dry-run' && !(refusalExplains && o.why === 'dependency-skipped');
+  if (o.status === 'duplicate') return !o.alreadyApplied && o.detail === undefined;
+  return false;
+}
+
 /**
  * The reply the member sees once the effects ran. The handler's text is used only when what it describes happened:
- * full-stop, a failure, a store refusal or a skipped dependent effect replaces it, and a case saved without its
- * mod-log post is reported privately with its number. A DM (notifyUser) never changes the reply.
+ * full-stop, a failure, a store refusal or a skipped dependent replaces it, a replay answers as its first run did,
+ * and whenever a case was saved but something after it did not happen, the reply names the case. A DM
+ * (notifyUser) never changes the reply.
  */
 export function replyFor(reply: HandlerReply | undefined, result: ExecutionResult): { content: string; ephemeral: boolean; overridden: boolean } {
   const base = reply ?? { content: 'Done.', ephemeral: true };
   const outcomes = result.outcomes.filter((o) => o.effect.kind !== 'notifyUser');
-  const replace = (content: string) => ({ content, ephemeral: true, overridden: true });
+  const saved = outcomes.filter((o) => CASE_KINDS.has(o.effect.kind) && (o.status === 'applied' || o.alreadyApplied)).map(caseNumberIn);
+  const savedNote = saved.length > 0 ? `\nSaved as case ${saved.filter((n) => n !== undefined).map((n) => `#${n}`).join(', ')}.` : '';
+  const replace = (content: string) => ({ content: savedNote && !content.includes('Saved as case') ? content + savedNote : content, ephemeral: true, overridden: true });
+
   if (outcomes.some((o) => o.why === 'full-stop')) return replace(FULL_STOP_REPLY);
-  const refused = outcomes.find((o) => o.status === 'refused');
+  const refused = outcomes.find(isRefusal);
   if (refused) {
     const text = refusalReply(refused);
     if (text !== undefined) return replace(text);
   }
-  // A dependent skipped behind a refusal (already answered) or a replay (the first run answered) is not a failure.
-  const explained = refused !== undefined || outcomes.some((o) => o.status === 'duplicate');
-  const notApplied = outcomes.some(
-    (o) => o.status === 'failed' || (o.status === 'skipped' && o.why !== 'dry-run' && !(explained && o.why === 'dependency-skipped')),
-  );
-  if (notApplied) return replace(NOT_APPLIED_REPLY);
+  if (outcomes.some((o) => notApplied(o, refused !== undefined))) return replace(NOT_APPLIED_REPLY);
   const dryRun = result.outcomes.some((o) => o.why === 'dry-run' || o.effect.idempotencyKey.startsWith(DRY_RUN_KEY_PREFIX));
   const content = dryRun ? `${base.content}\n${DRY_RUN_NOTE}` : base.content;
-  const unposted = outcomes.map(unpostedCase).filter((n) => n !== undefined);
+  const unposted = outcomes.filter((o) => CASE_KINDS.has(o.effect.kind) && o.status === 'applied' && o.error !== undefined).map(caseNumberIn);
   if (unposted.length > 0) {
-    const cases = unposted.map((n) => `#${n}`).join(', ');
+    const cases = unposted.filter((n) => n !== undefined).map((n) => `#${n}`).join(', ');
     return replace(`${content}\nSaved as case ${cases}, but the mod-log post failed: staff will not see it in the mod-log.`);
   }
   return { ...base, content, overridden: false };

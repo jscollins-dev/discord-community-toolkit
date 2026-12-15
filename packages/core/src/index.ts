@@ -35,6 +35,7 @@ export {
   type EscalationCase,
   type KillSwitchChange,
   type KillSwitchResult,
+  type RecordResult,
   type CaseRecord,
   type NewCaseNote,
   type ReportStatus,
