@@ -127,6 +127,16 @@ describe('hierarchy refusal', () => {
     });
   }
 
+  it('refuses when the member facts are incomplete, even with a low role position', async () => {
+    const unknown = memberFacts({ incomplete: true, highestRolePosition: 0 });
+    for (const [cmd, options] of Object.entries(reasoned)) {
+      if (cmd === 'unban') continue;
+      const result = await run(command(cmd, { ...options, reason: 'x' }, { members: { user: unknown } }));
+      expect(result.effects, cmd).toEqual([]);
+      expect(result.reply?.content).toMatch(/couldn’t check that member’s roles/);
+    }
+  });
+
   it('acts on an ordinary member below the bot', async () => {
     const result = await run(command('kick', { user: ids.member, reason: 'spam' }));
     expect(result.effects.map((e) => e.kind)).toEqual(['notifyUser', 'kickMember', 'recordCase']);
@@ -285,8 +295,18 @@ describe('channel controls', () => {
       { kind: 'setSlowmode', channelId: ids.channel, seconds: 30 },
       { kind: 'recordCase', case: { type: 'slowmode', channelId: ids.channel, targetUserId: null } },
     ]);
-    const lock = await run(command('lock', { channel: ids.channel, reason: 'raid' }), cfg);
-    expect(lock.effects[0]).toMatchObject({ kind: 'setChannelLock', locked: true });
+    for (const [name, locked] of [
+      ['lock', true],
+      ['unlock', false],
+    ] as const) {
+      const result = await run(command(name, { channel: ids.channel, reason: 'raid' }), cfg);
+      const [action, kase] = result.effects;
+      expect(action).toMatchObject({ kind: 'setChannelLock', idempotencyKey: `interaction-1:${name}`, channelId: ids.channel, locked });
+      // The case is recorded only if the lock change applied (a refused unlock records nothing) and names the channel.
+      expect(kase).toMatchObject({ kind: 'recordCase', dependsOn: `interaction-1:${name}`, case: { type: name, channelId: ids.channel, targetUserId: null } });
+      const refused = await execute(createMemoryStore(), [{ ...action!, reason: ' ' } as Effect, kase!]);
+      expect(refused.plan.skipped.map((s) => s.why)).toEqual(['missing-reason', 'dependency-skipped']);
+    }
   });
 });
 

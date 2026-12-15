@@ -16,6 +16,8 @@ export function hierarchyRefusal(
   target: MemberFacts,
   moderatorRoles: readonly Snowflake[],
 ): string | undefined {
+  // The adapter could not load the member's roles: fail closed rather than guess the hierarchy.
+  if (target.incomplete) return 'I couldn’t check that member’s roles, so I can’t act on them right now. Please try again.';
   if (target.userId === event.botUserId) return 'I can’t take moderation actions against myself.';
   if (target.userId === event.guildOwnerId) return 'I can’t take moderation actions against the server owner.';
   if (target.roleIds.some((role) => moderatorRoles.includes(role))) return 'I can’t take moderation actions against a moderator.';
