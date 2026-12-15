@@ -33,8 +33,10 @@ Gateway event → adapter → normalized event → feature handler → effects �
 
 The planner is a pure function in `core`. It decides which effects run, given:
 
-- **the kill switch:** `pause-automation` skips automated punitive actions; `full-stop` skips everything;
-- **dry-run:** plan everything, apply nothing;
+- **the kill switch:** `normal` applies effects; `pause-automation` skips every automated effect (actions and
+  alerts) while moderators keep working; `full-stop` skips everything except a moderator changing the kill switch;
+- **dry-run:** no member, channel or DM action is applied and no case is created; staff posts still go out marked
+  `[DRY RUN]`, and reports and notes are still recorded;
 - **idempotency:** an effect key that was already applied (for example, replayed after a Gateway resume) is skipped;
 - **reasons:** an effect without a reason is refused.
 

@@ -18,7 +18,7 @@ describe('core permission bits', () => {
 describe('intentsFor', () => {
   it('does not request Message Content unless the config opts in', () => {
     expect(intentsFor(exampleConfig)).not.toContain(GatewayIntentBits.MessageContent);
-    const optedIn = { ...exampleConfig, modules: { ...exampleConfig.modules, automod: { enabled: true, messageContent: true } } };
+    const optedIn = { ...exampleConfig, modules: { ...exampleConfig.modules, automod: { ...exampleConfig.modules.automod, enabled: true, messageContent: true } } };
     expect(intentsFor(optedIn)).toContain(GatewayIntentBits.MessageContent);
   });
 });
@@ -36,7 +36,7 @@ describe('executor', () => {
 
   it('applies an effect once, even if the same event is replayed', async () => {
     calls.length = 0;
-    const executor = createExecutor({ discord, store: createMemoryStore(), mode: async () => ({ killSwitch: 'off', dryRun: false }) });
+    const executor = createExecutor({ discord, store: createMemoryStore(), mode: async () => ({ killSwitch: 'normal', dryRun: false }) });
     await executor.execute([timeout], 'automated');
     const replay = await executor.execute([timeout], 'automated');
     expect(calls).toEqual(['timeout']);

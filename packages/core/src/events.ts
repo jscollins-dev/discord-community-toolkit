@@ -29,4 +29,60 @@ export interface MemberJoined {
   readonly joinedAt: Date;
 }
 
-export type CommunityEvent = MessageCreated | MemberJoined;
+
+/** Who ran a command or pressed a button. Role IDs come from the interaction, so no member cache is needed. */
+export interface ActorFacts {
+  readonly userId: Snowflake;
+  readonly roleIds: readonly Snowflake[];
+  readonly isGuildOwner: boolean;
+}
+
+/** What a handler needs to know about a member named in a user option, to apply hierarchy rules. */
+export interface MemberFacts {
+  readonly userId: Snowflake;
+  /** Empty when the user is not in the guild. */
+  readonly roleIds: readonly Snowflake[];
+  /** Position of the member's highest role; 0 (@everyone) when they have none or are not in the guild. */
+  readonly highestRolePosition: number;
+  readonly isBot: boolean;
+  readonly inGuild: boolean;
+}
+
+/** An option value as the adapter normalizes it: user and channel options arrive as their IDs. */
+export type CommandOptionValue = string | number | boolean;
+
+/** A slash command, normalized. Built by the adapter from the interaction; features never see discord.js. */
+export interface CommandInvoked {
+  readonly kind: 'command.invoked';
+  /** The interaction ID. Stable across retries, so it seeds the effects' idempotency keys. */
+  readonly interactionId: string;
+  readonly guildId: Snowflake;
+  readonly channelId: Snowflake;
+  readonly commandName: string;
+  readonly subcommand?: string;
+  /** Options by name. Absent optional options are left out. */
+  readonly options: Readonly<Record<string, CommandOptionValue>>;
+  readonly actor: ActorFacts;
+  readonly guildOwnerId: Snowflake;
+  readonly botUserId: Snowflake;
+  readonly botHighestRolePosition: number;
+  /** Resolved member facts for every user option, keyed by option name. */
+  readonly members: Readonly<Record<string, MemberFacts>>;
+  readonly createdAt: Date;
+}
+
+/** A button press or a modal submit, normalized. */
+export interface ComponentInvoked {
+  readonly kind: 'component.invoked';
+  readonly interactionId: string;
+  readonly guildId: Snowflake;
+  readonly channelId: Snowflake;
+  /** As built with componentCustomId(): the component's id, then its argument. */
+  readonly customId: string;
+  readonly actor: ActorFacts;
+  /** Modal field values by field id. Empty for buttons. */
+  readonly fields: Readonly<Record<string, string>>;
+  readonly createdAt: Date;
+}
+
+export type CommunityEvent = MessageCreated | MemberJoined | CommandInvoked | ComponentInvoked;

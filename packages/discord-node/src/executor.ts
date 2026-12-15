@@ -1,4 +1,4 @@
-import { planEffects, type DiscordPort, type Effect, type ExecutionMode, type Origin, type Plan, type Store } from '@dctk/core';
+import { idempotencyKeysOf, planEffects, type DiscordPort, type Effect, type ExecutionMode, type Origin, type Plan, type Store } from '@dctk/core';
 
 export interface ExecutionResult extends Plan {
   readonly failed: readonly { readonly effect: Effect; readonly error: unknown }[];
@@ -22,7 +22,9 @@ export function createExecutor(deps: ExecutorDeps): Executor {
       const mode = await deps.mode();
       const done = new Set<string>();
       for (const effect of effects) {
-        if (await deps.store.isEffectDone(effect.idempotencyKey)) done.add(effect.idempotencyKey);
+        for (const key of idempotencyKeysOf(effect)) {
+          if (await deps.store.isEffectDone(key)) done.add(key);
+        }
       }
       const plan = planEffects(effects, { mode, origin, isDone: (key) => done.has(key) });
 
@@ -50,10 +52,16 @@ async function apply(effect: Effect, { discord, store }: ExecutorDeps): Promise<
       return discord.kickMember(effect);
     case 'banMember':
       return discord.banMember(effect);
-    case 'createCase':
-      await store.createCase(effect);
-      return;
+    case 'recordCase': {
+      const { caseNumber } = await store.createCase({ ...effect.case, idempotencyKey: effect.idempotencyKey });
+      return discord.sendMessage({ channelId: effect.modLog.channelId, content: `Case #${caseNumber} · ${effect.modLog.summary}` });
+    }
     case 'sendModLog':
       return discord.sendMessage({ channelId: effect.channelId, content: effect.text });
+    case 'setKillSwitch':
+      return store.setKillSwitch(effect.guildId, effect.state, effect.actorId);
+    default:
+      // Phase 1 executor work (member, channel, DM, report and note effects) lands with the adapter changes.
+      throw new Error(`effect ${effect.kind} is not supported by this executor yet`);
   }
 }

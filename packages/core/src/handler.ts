@@ -1,6 +1,6 @@
 import type { Effect } from './effects.js';
-import type { CommunityEvent } from './events.js';
-import type { Clock } from './ports.js';
+import type { CommandInvoked, CommunityEvent, ComponentInvoked } from './events.js';
+import type { Clock, ReadPort } from './ports.js';
 
 export interface HandlerContext<Config> {
   readonly config: Config;
@@ -12,3 +12,34 @@ export type Handler<E extends CommunityEvent, Config = unknown> = (
   event: E,
   ctx: HandlerContext<Config>,
 ) => readonly Effect[] | Promise<readonly Effect[]>;
+
+/** Context for command and component handlers: config, clock, and read-only access to stored state. */
+export interface InteractionContext<Config> extends HandlerContext<Config> {
+  readonly read: ReadPort;
+}
+
+/** The interaction's answer. Sent whatever the planner does with the effects. */
+export interface HandlerReply {
+  readonly content: string;
+  readonly ephemeral: boolean;
+}
+
+export interface HandlerResult {
+  readonly effects: readonly Effect[];
+  readonly reply?: HandlerReply;
+}
+
+/**
+ * Handles one slash command. Pure apart from reads through ctx.read: no discord.js, no database, no Node.
+ * Refusals (missing role, hierarchy) are an ephemeral reply with no effects.
+ */
+export type CommandHandler<Config = unknown> = (
+  event: CommandInvoked,
+  ctx: InteractionContext<Config>,
+) => HandlerResult | Promise<HandlerResult>;
+
+/** Handles a button press or modal submit. Same rules as CommandHandler. */
+export type ComponentHandler<Config = unknown> = (
+  event: ComponentInvoked,
+  ctx: InteractionContext<Config>,
+) => HandlerResult | Promise<HandlerResult>;
