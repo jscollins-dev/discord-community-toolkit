@@ -20,7 +20,7 @@ describe('defineConfig', () => {
 
   it('fills Phase 1 thresholds and flags with defaults', () => {
     const config = defineConfig(minimal);
-    expect(config.modules.automod.joinBurst).toEqual({ joins: 10, windowSeconds: 60, slowmodeSeconds: 0, slowmodeChannelIds: [] });
+    expect(config.modules.automod.joinBurst).toEqual({ joins: 10, windowSeconds: 60, slowmodeSeconds: 0, slowmodeChannelIds: [], liveSlowmode: false });
     expect(config.modules.automod.rapidPosting).toEqual({ messages: 8, distinctChannels: 3, windowSeconds: 30 });
     expect(config.modules.automod.massMention).toEqual({ mentions: 10, windowSeconds: 60 });
     expect(config.modules.moderation).toEqual({ enabled: true, dm: true, channelControls: false });

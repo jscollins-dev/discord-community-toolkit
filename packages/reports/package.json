@@ -4,7 +4,7 @@
   "private": true,
   "license": "GPL-3.0-only",
   "type": "module",
-  "description": "Member reports queue. Shell for now: interfaces and fixtures. Depends only on @dctk/core.",
+  "description": "Member reports: /report intake with cooldown and duplicate collapse, a staff queue with claim, resolve, dismiss and escalate, and intake mutes. Depends only on @dctk/core.",
   "exports": {
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
   },

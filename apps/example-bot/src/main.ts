@@ -5,9 +5,9 @@
  *
  * Uses the in-memory store, so nothing survives a restart: for trying the toolkit, not for production.
  */
-import { evaluateMessage, type AutomodRule } from '@dctk/automod';
+import { initialAutomodState, runAutomod, type AutomodState } from '@dctk/automod';
 import { exampleConfig } from '@dctk/config/examples';
-import { killSwitchOf, systemClock, type Effect } from '@dctk/core';
+import { killSwitchOf, type Effect, type MemberJoined, type MessageCreated } from '@dctk/core';
 import { createMemoryStore } from '@dctk/core/testing';
 import {
   attachGatewayEvents,
@@ -18,6 +18,7 @@ import {
   safeError,
   startReadyz,
 } from '@dctk/discord-node';
+import { queueButtons, queueText } from '@dctk/reports';
 
 const token = process.env['DISCORD_TOKEN'];
 if (!token) {
@@ -26,7 +27,8 @@ if (!token) {
 }
 
 const config = exampleConfig;
-const rules: readonly AutomodRule[] = []; // Phase 1 adds the real rules.
+// In memory: a restart only resets the automod windows.
+let automodState: AutomodState = initialAutomodState;
 const store = createMemoryStore();
 const gateway = createGatewayClient(config);
 const executor = createExecutor({
@@ -34,8 +36,11 @@ const executor = createExecutor({
   store,
   // A moderator's stored change wins; until there is one, the configured starting state applies.
   mode: async () => ({ killSwitch: await killSwitchOf(store, config.guildId, config.safety.killSwitch), dryRun: config.safety.dryRun }),
-  // A real app renders cards with @dctk/reports (queueText and queueButtons). This example has no report commands.
-  reportQueue: { channelId: config.channels.reports, render: (report) => ({ content: `Report ${report.reportId} · ${report.status}` }) },
+  // Report cards are rendered from the stored report, so every post and edit shows its latest state and buttons.
+  reportQueue: {
+    channelId: config.channels.reports,
+    render: (report) => ({ content: queueText(report), buttons: queueButtons(report.reportId, report.status) }),
+  },
 });
 
 // Joins and messages take the same automated path: rules, then the executor (kill switch, dry-run, idempotency).
@@ -44,9 +49,14 @@ const runAutomated = async (effects: readonly Effect[]) => {
   const result = await executor.execute(effects, 'automated');
   for (const o of result.outcomes) if (o.error !== undefined) console.error(formatSafeError(safeError(`automod effect ${o.effect.kind}`, o.error)));
 };
+const automod = (event: MessageCreated | MemberJoined) => {
+  const result = runAutomod(automodState, event, config, new Date());
+  automodState = result.state;
+  return runAutomated(result.effects);
+};
 attachGatewayEvents(gateway.client, config, {
-  onMessageCreated: (event) => runAutomated(evaluateMessage(rules, event, { config, clock: systemClock })),
-  onMemberJoined: (event) => runAutomated(rules.flatMap((rule) => rule.onMemberJoined?.(event, { config, clock: systemClock }) ?? [])),
+  onMessageCreated: automod,
+  onMemberJoined: automod,
 });
 
 const readyz = await startReadyz({

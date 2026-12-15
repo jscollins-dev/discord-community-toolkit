@@ -4,7 +4,7 @@
   "private": true,
   "license": "GPL-3.0-only",
   "type": "module",
-  "description": "Moderation actions and cases: warn, timeout, kick, ban with required reasons. Shell for now: interfaces and fixtures. Depends only on @dctk/core.",
+  "description": "Moderation actions and cases: warn, timeout, kick, ban with required reasons. Depends only on @dctk/core.",
   "exports": {
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
   },

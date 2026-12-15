@@ -13,6 +13,7 @@
     "@dctk/config": "workspace:*",
     "@dctk/core": "workspace:*",
     "@dctk/discord-node": "workspace:*",
+    "@dctk/reports": "workspace:*",
     "discord.js": "14.28.1"
   }
 }

@@ -52,9 +52,9 @@ Because handlers are pure, every feature is tested with fixtures: no Discord, no
 | `@dctk/config` | Config and blueprint schemas, validation, examples | zod |
 | `@dctk/db` | Drizzle (Postgres) schema. Schema only: your app owns migrations | drizzle-orm |
 | `@dctk/discord-node` | discord.js Gateway client, effect executor, slash-command plumbing, `/readyz` | core, config, discord.js, `node:http` and `node:net` (for `/readyz`) |
-| `@dctk/automod` | Automod rules | core |
-| `@dctk/moderation` | Moderation actions and cases | core |
-| `@dctk/reports` | Member reports | core |
+| `@dctk/automod` | Metadata automod rules (join burst, rapid posting, mass mention): staff alerts, never punitive | core |
+| `@dctk/moderation` | Moderation slash commands, cases and notes, kill switch | core |
+| `@dctk/reports` | `/report` intake and the staff report queue | core |
 | `apps/example-bot` | Shows how an app composes the packages | everything |
 
 The "may depend on" column is enforced in CI for every package with dependency-cruiser (`pnpm boundaries`,
