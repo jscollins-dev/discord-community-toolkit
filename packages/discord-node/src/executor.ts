@@ -272,7 +272,7 @@ async function applyClaimed(effect: Effect, ctx: ApplyContext): Promise<unknown>
     case 'setChannelLock':
       return void (await discord.setChannelLock(effect));
     case 'notifyUser':
-      return void (await discord.sendDirectMessage({ userId: effect.userId, content: effect.text }));
+      return void (await discord.sendDirectMessage({ guildId: effect.guildId, userId: effect.userId, content: effect.text }));
     case 'sendModLog':
       return void (await discord.sendMessage({ channelId: effect.channelId, content: effect.text }));
     case 'postReportQueueItem':

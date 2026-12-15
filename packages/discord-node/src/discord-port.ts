@@ -53,8 +53,11 @@ export function createDiscordJsPort(client: Client): DiscordPort {
       const overwrite = Object.fromEntries(LOCKED_PERMISSIONS.map((p) => [p, locked ? false : null]));
       await channel.permissionOverwrites.edit(guild.roles.everyone, overwrite, { reason });
     },
-    async sendDirectMessage({ userId, content }) {
-      await client.users.send(userId, { content, allowedMentions: NO_MENTIONS });
+    async sendDirectMessage({ guildId, userId, content }) {
+      // A DM arrives outside the server, so say which server it is about. No name, no header: the text still stands.
+      const name = await client.guilds.fetch(guildId).then((g) => g.name, () => undefined);
+      const text = name ? `**${name}**\n${content}` : content;
+      await client.users.send(userId, { content: text, allowedMentions: NO_MENTIONS });
     },
     async sendMessage({ channelId, content, buttons }) {
       const channel = await sendable(channelId);

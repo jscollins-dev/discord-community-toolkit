@@ -45,8 +45,11 @@ export interface DiscordPort {
   setSlowmode(input: { guildId: Snowflake; channelId: Snowflake; seconds: number; reason: string }): Promise<void>;
   /** Locked: @everyone may not send messages in the channel. Unlocked: that overwrite is removed. */
   setChannelLock(input: { guildId: Snowflake; channelId: Snowflake; locked: boolean; reason: string }): Promise<void>;
-  /** A direct message. Throws when the member does not accept DMs from the bot. */
-  sendDirectMessage(input: { userId: Snowflake; content: string }): Promise<void>;
+  /**
+   * A direct message about something in this guild. The adapter names the guild in it, since handlers do not know
+   * its name. Throws when the member does not accept DMs from the bot.
+   */
+  sendDirectMessage(input: { guildId: Snowflake; userId: Snowflake; content: string }): Promise<void>;
   /** Posts to a channel and returns the new message's ID. */
   sendMessage(input: { channelId: Snowflake } & BotMessage): Promise<{ messageId: Snowflake }>;
   /** Replaces a bot message's text and buttons. */

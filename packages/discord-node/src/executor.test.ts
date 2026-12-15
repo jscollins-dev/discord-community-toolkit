@@ -303,14 +303,16 @@ describe('createDiscordJsPort', () => {
     const client = {
       channels: { fetch: async () => channel },
       users: { send: async (_id: string, options: unknown) => void sent.push(options) },
+      guilds: { fetch: async () => ({ name: 'Crescent Test' }) },
     } as unknown as Client;
     const port = createDiscordJsPort(client);
     await port.sendMessage({ channelId: QUEUE, content: '@everyone', buttons: [{ customId: 'report.claim:1', label: 'Claim', style: 'primary' }] });
     await port.editMessage({ channelId: QUEUE, messageId: '1', content: 'x' });
-    await port.sendDirectMessage({ userId: TARGET, content: 'hi' });
+    await port.sendDirectMessage({ guildId: G, userId: TARGET, content: 'hi' });
     expect(sent).toHaveLength(3);
     for (const options of sent) expect(options).toMatchObject({ allowedMentions: { parse: [], repliedUser: false } });
     expect(sent[0]).toMatchObject({ components: [{ type: 1, components: [{ type: 2, custom_id: 'report.claim:1', style: 1 }] }] });
     expect(sent[1]).toMatchObject({ components: [] });
+    expect(sent[2]).toMatchObject({ content: '**Crescent Test**\nhi' });
   });
 });
