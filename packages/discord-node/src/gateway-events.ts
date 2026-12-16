@@ -1,5 +1,5 @@
 import type { ToolkitConfig } from '@dctk/config';
-import type { MemberBoostState, MemberJoined, MemberLeft, MemberUpdated, MessageCreated, Snowflake } from '@dctk/core';
+import type { GatewayPosition, MemberBoostState, MemberJoined, MemberLeft, MemberUpdated, MessageCreated, Snowflake } from '@dctk/core';
 import {
   Events,
   GatewayDispatchEvents,
@@ -91,7 +91,7 @@ export interface MemberRemovePayload {
  * which needs the member cached: the bot keeps no member cache. Undefined when the payload does not say whether the
  * member boosts (premium_since absent or unreadable), so nothing is ended on a guess.
  */
-export function toMemberUpdated(data: MemberUpdatePayload, receivedAt: Date = new Date()): MemberUpdated | undefined {
+export function toMemberUpdated(data: MemberUpdatePayload, receivedAt: Date = new Date(), gateway?: GatewayPosition): MemberUpdated | undefined {
   if (data.premium_since === undefined) return undefined;
   const premiumSince = data.premium_since === null ? null : new Date(data.premium_since);
   if (premiumSince !== null && Number.isNaN(premiumSince.getTime())) return undefined;
@@ -102,36 +102,52 @@ export function toMemberUpdated(data: MemberUpdatePayload, receivedAt: Date = ne
     userId: data.user.id,
     premiumSince,
     receivedAt,
+    ...(gateway ? { gateway } : {}),
   };
 }
 
 /** member.left from a raw GUILD_MEMBER_REMOVE (sent whether or not the member was cached). */
-export function toMemberLeft(data: MemberRemovePayload, receivedAt: Date = new Date()): MemberLeft {
+export function toMemberLeft(data: MemberRemovePayload, receivedAt: Date = new Date(), gateway?: GatewayPosition): MemberLeft {
   return {
     kind: 'member.left',
     eventId: `member.left:${data.guild_id}:${data.user.id}:${receivedAt.getTime()}`,
     guildId: data.guild_id,
     userId: data.user.id,
     receivedAt,
+    ...(gateway ? { gateway } : {}),
   };
 }
 
 /**
- * A member's boost state from the REST API (not the cache): not in the guild, or in it with premium_since. undefined
- * when the request failed for another reason, so the caller changes nothing.
+ * A member's boost state from the REST API (not the cache): not in the guild, or in it with premium_since. A member
+ * object without premium_since is not boosting: Discord leaves the field out then. undefined when the request
+ * failed for another reason, or the reply is not a member or has an unreadable premium_since, so the caller changes
+ * nothing.
  */
 export async function fetchMemberBoostState(client: Client, guildId: Snowflake, userId: Snowflake): Promise<MemberBoostState | undefined> {
+  let raw: unknown;
   try {
-    const raw = (await client.rest.get(Routes.guildMember(guildId, userId))) as APIGuildMember;
-    if (raw.premium_since === undefined) return undefined;
-    const premiumSince = raw.premium_since === null ? null : new Date(raw.premium_since);
-    if (premiumSince !== null && Number.isNaN(premiumSince.getTime())) return undefined;
-    return { inGuild: true, premiumSince };
+    raw = await client.rest.get(Routes.guildMember(guildId, userId));
   } catch (error) {
     const code = (error as { code?: unknown }).code;
     if (code === RESTJSONErrorCodes.UnknownMember || code === RESTJSONErrorCodes.UnknownUser) return { inGuild: false };
     return undefined;
   }
+  const member = raw as Partial<APIGuildMember> | null;
+  // A full member object names its user; anything else is not read as "not boosting".
+  if (typeof member !== 'object' || member === null || typeof member.user?.id !== 'string') return undefined;
+  const since: unknown = member.premium_since;
+  if (since === undefined || since === null) return { inGuild: true, premiumSince: null };
+  if (typeof since !== 'string') return undefined;
+  const premiumSince = new Date(since);
+  return Number.isNaN(premiumSince.getTime()) ? undefined : { inGuild: true, premiumSince };
+}
+
+/** A raw Gateway dispatch, as discord.js emits it on Events.Raw: name, sequence and data. */
+export interface RawDispatch {
+  readonly t: string | null;
+  readonly s: number | null;
+  readonly d: unknown;
 }
 
 export interface GatewayEventHandlers {
@@ -172,32 +188,41 @@ export function attachGatewayEvents(client: Client, config: ToolkitConfig, handl
     run(event.kind, () => handlers.onMemberJoined?.(event));
   };
 
-  // Receipt time is read here, before the app's queue, so waiting in it moves neither the 15-minute rule nor an end.
-  const onUpdate = (data: MemberUpdatePayload) => {
-    if (data.guild_id !== config.guildId || !handlers.onMemberUpdated) return;
-    const event = toMemberUpdated(data, new Date());
-    if (event) run(event.kind, () => handlers.onMemberUpdated?.(event));
-  };
-  const onRemove = (data: MemberRemovePayload) => {
-    if (data.guild_id !== config.guildId || !handlers.onMemberLeft) return;
-    const event = toMemberLeft(data, new Date());
-    run(event.kind, () => handlers.onMemberLeft?.(event));
-  };
-  const onSessionReady = () => {
-    if (handlers.onSessionStarted) run('session.started', () => handlers.onSessionStarted?.());
+  // Member updates, removes and READY are read from raw dispatches, which carry the Gateway sequence; READY carries
+  // the session ID. A resume keeps the session and replays dispatches with their original sequence numbers.
+  const sessions = new Map<number, string>();
+  const onRaw = (packet: RawDispatch, shardId: number) => {
+    if (packet.t === GatewayDispatchEvents.Ready) {
+      const sessionId = (packet.d as { session_id?: unknown } | null)?.session_id;
+      if (typeof sessionId === 'string') sessions.set(shardId, sessionId);
+      // READY starts a new session (first connect, or after an invalid session); RESUMED replays what was missed instead.
+      if (handlers.onSessionStarted) run('session.started', () => handlers.onSessionStarted?.());
+      return;
+    }
+    if (packet.t !== GatewayDispatchEvents.GuildMemberUpdate && packet.t !== GatewayDispatchEvents.GuildMemberRemove) return;
+    // Receipt time is read here, before the app's queue, so waiting in it moves neither the 15-minute rule nor an end.
+    const receivedAt = new Date();
+    const sessionId = sessions.get(shardId);
+    const gateway = sessionId !== undefined && typeof packet.s === 'number' ? { sessionId, sequence: packet.s } : undefined;
+    if (packet.t === GatewayDispatchEvents.GuildMemberUpdate) {
+      const data = packet.d as MemberUpdatePayload;
+      if (data.guild_id !== config.guildId || !handlers.onMemberUpdated) return;
+      const event = toMemberUpdated(data, receivedAt, gateway);
+      if (event) run(event.kind, () => handlers.onMemberUpdated?.(event));
+    } else {
+      const data = packet.d as MemberRemovePayload;
+      if (data.guild_id !== config.guildId || !handlers.onMemberLeft) return;
+      const event = toMemberLeft(data, receivedAt, gateway);
+      run(event.kind, () => handlers.onMemberLeft?.(event));
+    }
   };
 
   client.on(Events.MessageCreate, onMessage);
   client.on(Events.GuildMemberAdd, onJoin);
-  client.ws.on(GatewayDispatchEvents.GuildMemberUpdate, onUpdate);
-  client.ws.on(GatewayDispatchEvents.GuildMemberRemove, onRemove);
-  // READY starts a new session (first connect, or after an invalid session); RESUMED replays what was missed instead.
-  client.ws.on(GatewayDispatchEvents.Ready, onSessionReady);
+  client.on(Events.Raw, onRaw);
   return () => {
     client.off(Events.MessageCreate, onMessage);
     client.off(Events.GuildMemberAdd, onJoin);
-    client.ws.off(GatewayDispatchEvents.GuildMemberUpdate, onUpdate);
-    client.ws.off(GatewayDispatchEvents.GuildMemberRemove, onRemove);
-    client.ws.off(GatewayDispatchEvents.Ready, onSessionReady);
+    client.off(Events.Raw, onRaw);
   };
 }

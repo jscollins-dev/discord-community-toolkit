@@ -45,6 +45,8 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
   const killSwitch = new Map<Snowflake, KillSwitchState>();
   const boosts: BoostPeriod[] = [];
   const openBoostAt = (guildId: Snowflake, userId: Snowflake) => boosts.findIndex((b) => b.guildId === guildId && b.userId === userId && b.endedAt === null);
+  const boostAt = (guildId: Snowflake, userId: Snowflake, startedAt: Date) =>
+    boosts.findIndex((b) => b.guildId === guildId && b.userId === userId && b.startedAt.getTime() === startedAt.getTime());
 
   const pair = (a: string, b: string) => `${a}\u0000${b}`;
   const reportAt = (guildId: Snowflake, reportId: string) => reports.findIndex((r) => r.guildId === guildId && r.reportId === reportId);
@@ -257,10 +259,14 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
     async openBoostPeriods(guildId) {
       return copy(boosts.filter((b) => b.guildId === guildId && b.endedAt === null));
     },
+    async boostPeriod(guildId, userId, startedAt) {
+      return copy(boosts[boostAt(guildId, userId, startedAt)]);
+    },
     async startBoostPeriod(key, input) {
       if (claimed.has(key)) return undefined;
       const row: BoostPeriod = copy({ guildId: input.guildId, userId: input.userId, startedAt: input.startedAt, endedAt: null });
-      const result = openBoostAt(input.guildId, input.userId) === -1 ? ({ result: 'written' } as const) : ({ result: 'unchanged' } as const);
+      const free = openBoostAt(input.guildId, input.userId) === -1 && boostAt(input.guildId, input.userId, input.startedAt) === -1;
+      const result = free ? ({ result: 'written' } as const) : ({ result: 'unchanged' } as const);
       claimForRecord(key, result);
       if (result.result === 'written') boosts.push(row);
       return result;
@@ -274,6 +280,17 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
       const result = matches ? ({ result: 'written' } as const) : ({ result: 'unchanged' } as const);
       claimForRecord(key, result);
       if (open && matches) boosts[index] = { ...open, endedAt };
+      return result;
+    },
+    async reopenBoostPeriod(key, input) {
+      if (claimed.has(key)) return undefined;
+      const index = boostAt(input.guildId, input.userId, input.startedAt);
+      const closed = boosts[index];
+      const matches =
+        closed !== undefined && closed.endedAt?.getTime() === input.endedAt.getTime() && openBoostAt(input.guildId, input.userId) === -1;
+      const result = matches ? ({ result: 'written' } as const) : ({ result: 'unchanged' } as const);
+      claimForRecord(key, result);
+      if (closed && matches) boosts[index] = { ...closed, endedAt: null };
       return result;
     },
   };

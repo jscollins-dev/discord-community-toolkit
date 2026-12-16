@@ -1,7 +1,7 @@
 export type { RecognitionConfig } from './config.js';
 export {
   handleBoostEvent,
-  reconcileBoostPeriods,
+  reconcileBoostPeriod,
   createBoostRecognition,
   boostThanksText,
   RECENT_BOOST_MS,

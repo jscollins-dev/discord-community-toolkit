@@ -402,14 +402,19 @@ async function apply(effect: Effect, ctx: ApplyContext): Promise<EffectOutcome> 
       return effect.modLog ? postModLog(discord, effect, effect.modLog, effect.modLog.summary, {}) : { effect, status: 'applied' };
     }
     case 'startBoostPeriod':
-    case 'endBoostPeriod': {
+    case 'endBoostPeriod':
+    case 'reopenBoostPeriod': {
+      const period = { guildId: effect.guildId, userId: effect.userId, startedAt: effect.startedAt };
       const result =
         effect.kind === 'startBoostPeriod'
-          ? await store.startBoostPeriod(key, { guildId: effect.guildId, userId: effect.userId, startedAt: effect.startedAt })
-          : await store.endBoostPeriod(key, { guildId: effect.guildId, userId: effect.userId, startedAt: effect.startedAt, endedAt: effect.endedAt });
+          ? await store.startBoostPeriod(key, period)
+          : effect.kind === 'endBoostPeriod'
+            ? await store.endBoostPeriod(key, { ...period, endedAt: effect.endedAt })
+            : await store.reopenBoostPeriod(key, { ...period, endedAt: effect.endedAt });
       if (!result) {
         // A period opened by an earlier run (live, dry-run, or a replay of this batch) never authorizes a thank-you:
-        // only the run that opens it may post. A replayed end still lets the restart that depends on it open.
+        // only the run that opens it may post. A replayed end still lets the restart that depends on it open, and a
+        // reopen is never thanked.
         const replayed = await replayedRecord(effect, store);
         return effect.kind === 'startBoostPeriod' ? { ...replayed, alreadyApplied: false } : replayed;
       }

@@ -3,6 +3,7 @@ export type {
   MessageCreated,
   MemberJoined,
   MemberUpdated,
+  GatewayPosition,
   MemberLeft,
   ActorFacts,
   MemberFacts,
@@ -51,6 +52,7 @@ export {
   type BoostPeriod,
   type BoostPeriodStart,
   type BoostPeriodEnd,
+  type BoostPeriodReopen,
   type BoostPeriodResult,
   type MemberBoostState,
 } from './records.js';

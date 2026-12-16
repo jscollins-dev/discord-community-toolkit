@@ -4,6 +4,7 @@ import type { Snowflake } from './events.js';
 import type {
   BoostPeriod,
   BoostPeriodEnd,
+  BoostPeriodReopen,
   BoostPeriodResult,
   BoostPeriodStart,
   CaseRecord,
@@ -191,9 +192,12 @@ export interface Store {
   openBoostPeriod(guildId: Snowflake, userId: Snowflake): Promise<BoostPeriod | undefined>;
   /** Every boost period in the guild that has not ended (one per boosting member, so few rows). */
   openBoostPeriods(guildId: Snowflake): Promise<readonly BoostPeriod[]>;
+  /** The member's boost period that started at `startedAt`, open or closed. There is at most one per start. */
+  boostPeriod(guildId: Snowflake, userId: Snowflake, startedAt: Date): Promise<BoostPeriod | undefined>;
   /**
-   * Opens a boost period, only if the member has none open (checked in the same transaction; in SQL a partial
-   * unique index on the open period). undefined when the key was claimed before.
+   * Opens a boost period, only if the member has none open and none with the same start (checked in the same
+   * transaction; in SQL a partial unique index on the open period and a unique index on the start). undefined when
+   * the key was claimed before.
    */
   startBoostPeriod(key: string, input: BoostPeriodStart): Promise<BoostPeriodResult | undefined>;
   /**
@@ -201,6 +205,11 @@ export interface Store {
    * open period. undefined when the key was claimed before.
    */
   endBoostPeriod(key: string, input: BoostPeriodEnd): Promise<BoostPeriodResult | undefined>;
+  /**
+   * Clears endedAt on the member's period that started at input.startedAt, only if it ended at input.endedAt and the
+   * member has no other period open; 'unchanged' otherwise. undefined when the key was claimed before.
+   */
+  reopenBoostPeriod(key: string, input: BoostPeriodReopen): Promise<BoostPeriodResult | undefined>;
 }
 
 /** The kill switch in force: the stored state if a moderator ever set one, otherwise the configured starting state. */
@@ -222,6 +231,7 @@ const READ_METHODS = [
   'isReportIntakeMuted',
   'openBoostPeriod',
   'openBoostPeriods',
+  'boostPeriod',
 ] as const satisfies readonly (keyof Store)[];
 
 /**
@@ -242,5 +252,6 @@ export function readPortOf(store: Store): ReadPort {
     isReportIntakeMuted: store.isReportIntakeMuted.bind(store),
     openBoostPeriod: store.openBoostPeriod.bind(store),
     openBoostPeriods: store.openBoostPeriods.bind(store),
+    boostPeriod: store.boostPeriod.bind(store),
   });
 }

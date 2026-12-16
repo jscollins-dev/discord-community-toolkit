@@ -30,6 +30,15 @@ export interface MemberJoined {
 }
 
 /**
+ * Where a dispatch sits in its Gateway session: Discord numbers dispatches in a session in order, and a resume
+ * replays them with their original numbers. Lets a handler drop a dispatch it already processed.
+ */
+export interface GatewayPosition {
+  readonly sessionId: string;
+  readonly sequence: number;
+}
+
+/**
  * A member's server boost state, from a member update. Member updates carry no ID or timestamp of their own, and
  * the bot keeps no member cache, so this is the boost state the update reports, not what changed: handlers compare
  * it with what is stored.
@@ -44,9 +53,11 @@ export interface MemberUpdated {
   readonly premiumSince: Date | null;
   /**
    * When the adapter received the update, before any queue: the 15-minute thank-you rule and a boost's end time use
-   * it. A replay of the same delivered event carries the same time.
+   * it.
    */
   readonly receivedAt: Date;
+  /** The dispatch's session and sequence, when the adapter knows them. */
+  readonly gateway?: GatewayPosition;
 }
 
 /** A member left the guild, was kicked or was banned. */
@@ -57,6 +68,8 @@ export interface MemberLeft {
   readonly userId: Snowflake;
   /** When the adapter received the removal, before any queue: an open boost period ends at this time. */
   readonly receivedAt: Date;
+  /** The dispatch's session and sequence, when the adapter knows them. */
+  readonly gateway?: GatewayPosition;
 }
 
 /** Who ran a command or pressed a button. Role IDs come from the interaction, so no member cache is needed. */

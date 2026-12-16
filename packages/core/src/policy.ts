@@ -201,6 +201,7 @@ function dryRunVersion(effect: Effect): Effect | undefined {
     case 'setKillSwitch':
     case 'startBoostPeriod':
     case 'endBoostPeriod':
+    case 'reopenBoostPeriod':
       return effect;
     default:
       return effectClass(effect) === 'external' ? undefined : effect;

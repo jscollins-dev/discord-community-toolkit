@@ -2,6 +2,7 @@ import type { MessageButton } from './commands.js';
 import type { Snowflake } from './events.js';
 import type {
   BoostPeriodEnd,
+  BoostPeriodReopen,
   BoostPeriodStart,
   CaseFields,
   EscalationCase,
@@ -78,6 +79,11 @@ export type Effect =
   | E<'startBoostPeriod', BoostPeriodStart>
   /** Closes the member's open boost period that started at `startedAt`, if it is still open. */
   | E<'endBoostPeriod', BoostPeriodEnd>
+  /**
+   * Reopens a closed boost period that Discord says is still running (a stale end closed it). Its key names the end
+   * it undoes, so a period closed and reopened again gets a new key each time.
+   */
+  | E<'reopenBoostPeriod', BoostPeriodReopen>
   // records that become a "[DRY RUN]" mod-log line in dry-run
   | E<
       'recordCase',
@@ -135,6 +141,7 @@ const CLASS: Readonly<Record<EffectKind, EffectClass>> = {
   muteReportIntake: 'record',
   startBoostPeriod: 'record',
   endBoostPeriod: 'record',
+  reopenBoostPeriod: 'record',
   setKillSwitch: 'control',
 };
 

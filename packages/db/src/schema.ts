@@ -250,8 +250,9 @@ export function killSwitchStateOf(stored: string): (typeof KILL_SWITCH_STATES)[n
 
 /**
  * Server boosts, one row per boost: who, from when (Discord's premium_since) and until when (null while it lasts).
- * Kept for recognition (achievements later). No message content. At most one open period per member, enforced by
- * the partial unique index; Store.startBoostPeriod inserts with ON CONFLICT DO NOTHING on it.
+ * Kept for recognition (achievements later). No message content. At most one open period per member (the partial
+ * unique index) and one row per member and start (boost_periods_member); Store.startBoostPeriod inserts with ON
+ * CONFLICT DO NOTHING on both.
  */
 export const boostPeriods = pgTable(
   'boost_periods',
@@ -266,7 +267,8 @@ export const boostPeriods = pgTable(
   },
   (t) => [
     uniqueIndex('boost_periods_open').on(t.guildId, t.userId).where(sql`${t.endedAt} is null`),
-    index('boost_periods_member').on(t.guildId, t.userId, t.startedAt),
+    // One row per boost: a period closed by a stale end is reopened, never started a second time.
+    uniqueIndex('boost_periods_member').on(t.guildId, t.userId, t.startedAt),
     check('boost_periods_ends_after_start', sql`${t.endedAt} is null or ${t.endedAt} >= ${t.startedAt}`),
   ],
 );
