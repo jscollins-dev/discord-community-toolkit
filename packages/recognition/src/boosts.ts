@@ -6,7 +6,7 @@ export const RECENT_BOOST_MS = 15 * 60_000;
 
 export const boostThanksText = (userId: Snowflake): string => `Thanks for boosting the server, <@${userId}>.`;
 
-/** What the boost handlers need: config, clock (reconciliation's check time), and the boost period reads. */
+/** What the boost handlers need: config, clock (the reconnect check's time), and the boost period reads. */
 export type BoostContext = Pick<EventContext<RecognitionConfig>, 'config' | 'clock'> & {
   readonly read: Pick<ReadPort, 'openBoostPeriod' | 'openBoostPeriods' | 'boostPeriod'>;
 };
@@ -30,21 +30,33 @@ const periodKey = (guildId: Snowflake, userId: Snowflake, startedAt: Date) => `r
  *   update was received within RECENT_BOOST_MS of T (an existing booster first seen later, or a catch-up after a
  *   pause, is recorded silently).
  * - premium_since null, or the member left: close the open period at the event's receipt time.
+ * Opening or reopening T also caps, in the same store transaction, any earlier period that ended after T (an end
+ * observed late) to end at T, so periods never overlap.
  * premium_since only moves forward, so a T older than the open period's start is a stale event and changes nothing.
  */
 export async function handleBoostEvent(event: MemberUpdated | MemberLeft, ctx: BoostContext): Promise<readonly Effect[]> {
   if (!ctx.config.modules.recognition.enabled) return [];
   const state: MemberBoostState = event.kind === 'member.left' ? { inGuild: false } : { inGuild: true, premiumSince: event.premiumSince };
-  return convergeEffects(ctx, event.guildId, event.userId, state, event.receivedAt, true);
+  return convergeEffects(ctx, event.guildId, event.userId, state, event.receivedAt);
 }
 
 /**
- * Converges one member's periods on a state read from Discord's REST API, at the check time, the same way as
- * handleBoostEvent but never thanking.
+ * The reconnect check for one open period: closes it if Discord's REST API says the member left or stopped boosting
+ * (at the check time), or boosts since a later start (at that start: the boost it was looked up for lapsed). It never
+ * opens, reopens or thanks: a boost begun while the bot was away is recorded, and thanked if recent, by the member's
+ * next update. Nothing happens unless `period` is still the member's open period, so a result read before a live
+ * event changed the member's periods cannot undo that event.
  */
-export async function reconcileBoostPeriod(guildId: Snowflake, userId: Snowflake, state: MemberBoostState, ctx: BoostContext): Promise<readonly Effect[]> {
+export async function reconcileBoostPeriod(period: BoostPeriod, state: MemberBoostState, ctx: BoostContext): Promise<readonly Effect[]> {
   if (!ctx.config.modules.recognition.enabled) return [];
-  return convergeEffects(ctx, guildId, userId, state, ctx.clock.now(), false);
+  const { guildId, userId, startedAt } = period;
+  const open = await ctx.read.openBoostPeriod(guildId, userId);
+  if (!open || open.startedAt.getTime() !== startedAt.getTime()) return [];
+  if (!state.inGuild) return [endEffect(guildId, userId, startedAt, ctx.clock.now(), 'Booster left the server')];
+  if (!state.premiumSince) return [endEffect(guildId, userId, startedAt, ctx.clock.now(), 'Server boost ended')];
+  // A later boost: the one looked up lapsed by then. The same or an older start changes nothing.
+  if (state.premiumSince.getTime() > startedAt.getTime()) return [endEffect(guildId, userId, startedAt, state.premiumSince, 'Server boost restarted')];
+  return [];
 }
 
 /** Reads a member's boost state from Discord now; undefined when it could not be read. */
@@ -62,10 +74,12 @@ export interface BoostRecognitionDeps extends BoostContext {
  *
  * - Replays: a dispatch whose sequence is not newer than the last one processed in its Gateway session was
  *   processed already, and is dropped (kept in memory for the process's life).
- * - After a fresh Gateway session (not a resume), events missed while the bot was away are gone, so each open
- *   period is checked against Discord's REST API. Each member's result is applied as its own step in the same
- *   queue, and skipped if a Gateway event about that member was received after the lookup started: that event is
- *   newer than the lookup. A member whose state could not be read is left as it is. Never thanks anyone.
+ * - After a fresh Gateway session (not a resume), ends missed while the bot was away are gone, so each open period
+ *   is checked against Discord's REST API and closed if the member left or stopped boosting (reconcileBoostPeriod).
+ *   The check only closes periods. Each result is applied as its own step in the same queue, and dropped if a newer
+ *   fresh session started a newer check, if a Gateway event about that member was received since this check began
+ *   (the event carries the member's state too, and is newer), or if the member's open period is no longer the one
+ *   looked up. A member whose state could not be read is left as it is.
  */
 export function createBoostRecognition(deps: BoostRecognitionDeps) {
   let chain: Promise<unknown> = Promise.resolve();
@@ -80,12 +94,14 @@ export function createBoostRecognition(deps: BoostRecognitionDeps) {
 
   /** The last sequence processed in each Gateway session. */
   const lastSequence = new Map<string, number>();
-  /** Members with a REST lookup in flight or waiting to be applied: when it started, and whether an event overtook it. */
-  const lookups = new Map<Snowflake, { readonly startedAt: number; overtaken: boolean }>();
+  /** Counts the Gateway events received; for each member, the count when the last event about them was received. */
+  let received = 0;
+  const lastReceived = new Map<Snowflake, number>();
+  /** The current reconnect check: each fresh session starts a new one and retires the one before. */
+  let generation = 0;
 
   const onEvent = (event: MemberUpdated | MemberLeft) => {
-    const lookup = lookups.get(event.userId);
-    if (lookup && event.receivedAt.getTime() >= lookup.startedAt) lookup.overtaken = true;
+    lastReceived.set(event.userId, ++received);
     return enqueue(async () => {
       if (event.gateway) {
         const last = lastSequence.get(event.gateway.sessionId);
@@ -98,6 +114,9 @@ export function createBoostRecognition(deps: BoostRecognitionDeps) {
 
   const onSessionStarted = async (): Promise<void> => {
     if (!deps.config.modules.recognition.enabled) return;
+    const check = ++generation;
+    const since = received;
+    const current = (userId: Snowflake) => check === generation && (lastReceived.get(userId) ?? 0) <= since;
     const guildId = deps.config.guildId;
     let open: readonly BoostPeriod[] = [];
     await enqueue(async () => {
@@ -106,19 +125,18 @@ export function createBoostRecognition(deps: BoostRecognitionDeps) {
     });
     const errors: unknown[] = [];
     const steps: Promise<void>[] = [];
-    for (const { userId } of open) {
-      const entry = { startedAt: deps.clock.now().getTime(), overtaken: false };
-      lookups.set(userId, entry);
+    for (const period of open) {
+      if (check !== generation) break;
+      if (!current(period.userId)) continue;
       let state: MemberBoostState | undefined;
       try {
-        state = await deps.lookup(guildId, userId);
+        state = await deps.lookup(guildId, period.userId);
       } catch {
         state = undefined;
       }
       const step = enqueue(async () => {
-        if (lookups.get(userId) === entry) lookups.delete(userId);
-        if (!state || entry.overtaken) return [];
-        return reconcileBoostPeriod(guildId, userId, state, deps);
+        if (!state || !current(period.userId)) return [];
+        return reconcileBoostPeriod(period, state, deps);
       });
       steps.push(step.catch((error: unknown) => void errors.push(error)));
     }
@@ -139,7 +157,6 @@ async function convergeEffects(
   userId: Snowflake,
   state: MemberBoostState,
   at: Date,
-  thank: boolean,
 ): Promise<Effect[]> {
   const open = await ctx.read.openBoostPeriod(guildId, userId);
   const premiumSince = state.inGuild ? state.premiumSince : null;
@@ -189,7 +206,7 @@ async function convergeEffects(
   });
   const channelId = ctx.config.modules.recognition.boosts.channelId;
   // A boost dated after its receipt (clock skew) counts as recent.
-  if (thank && channelId !== undefined && at.getTime() - premiumSince.getTime() <= RECENT_BOOST_MS) {
+  if (channelId !== undefined && at.getTime() - premiumSince.getTime() <= RECENT_BOOST_MS) {
     const text = boostThanksText(userId);
     effects.push({
       kind: 'sendChannelMessage',

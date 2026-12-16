@@ -47,6 +47,13 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
   const openBoostAt = (guildId: Snowflake, userId: Snowflake) => boosts.findIndex((b) => b.guildId === guildId && b.userId === userId && b.endedAt === null);
   const boostAt = (guildId: Snowflake, userId: Snowflake, startedAt: Date) =>
     boosts.findIndex((b) => b.guildId === guildId && b.userId === userId && b.startedAt.getTime() === startedAt.getTime());
+  /** An end observed after a later boost began is moved back to that boost's start, so no two periods overlap. */
+  const capEarlierBoosts = (guildId: Snowflake, userId: Snowflake, startedAt: Date) => {
+    boosts.forEach((b, i) => {
+      if (b.guildId !== guildId || b.userId !== userId || b.startedAt.getTime() >= startedAt.getTime()) return;
+      if (b.endedAt !== null && b.endedAt.getTime() > startedAt.getTime()) boosts[i] = { ...b, endedAt: new Date(startedAt.getTime()) };
+    });
+  };
 
   const pair = (a: string, b: string) => `${a}\u0000${b}`;
   const reportAt = (guildId: Snowflake, reportId: string) => reports.findIndex((r) => r.guildId === guildId && r.reportId === reportId);
@@ -268,7 +275,10 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
       const free = openBoostAt(input.guildId, input.userId) === -1 && boostAt(input.guildId, input.userId, input.startedAt) === -1;
       const result = free ? ({ result: 'written' } as const) : ({ result: 'unchanged' } as const);
       claimForRecord(key, result);
-      if (result.result === 'written') boosts.push(row);
+      if (result.result === 'written') {
+        capEarlierBoosts(input.guildId, input.userId, input.startedAt);
+        boosts.push(row);
+      }
       return result;
     },
     async endBoostPeriod(key, input) {
@@ -290,7 +300,10 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
         closed !== undefined && closed.endedAt?.getTime() === input.endedAt.getTime() && openBoostAt(input.guildId, input.userId) === -1;
       const result = matches ? ({ result: 'written' } as const) : ({ result: 'unchanged' } as const);
       claimForRecord(key, result);
-      if (closed && matches) boosts[index] = { ...closed, endedAt: null };
+      if (closed && matches) {
+        boosts[index] = { ...closed, endedAt: null };
+        capEarlierBoosts(input.guildId, input.userId, input.startedAt);
+      }
       return result;
     },
   };

@@ -196,8 +196,10 @@ export interface Store {
   boostPeriod(guildId: Snowflake, userId: Snowflake, startedAt: Date): Promise<BoostPeriod | undefined>;
   /**
    * Opens a boost period, only if the member has none open and none with the same start (checked in the same
-   * transaction; in SQL a partial unique index on the open period and a unique index on the start). undefined when
-   * the key was claimed before.
+   * transaction; in SQL a partial unique index on the open period and a unique index on the start). When it opens
+   * one, any earlier period of the member that ended after input.startedAt is capped to end then, in the same
+   * transaction: an end observed late (a REST check or an end dispatch received after the new boost began) never
+   * leaves two periods overlapping. undefined when the key was claimed before.
    */
   startBoostPeriod(key: string, input: BoostPeriodStart): Promise<BoostPeriodResult | undefined>;
   /**
@@ -207,7 +209,8 @@ export interface Store {
   endBoostPeriod(key: string, input: BoostPeriodEnd): Promise<BoostPeriodResult | undefined>;
   /**
    * Clears endedAt on the member's period that started at input.startedAt, only if it ended at input.endedAt and the
-   * member has no other period open; 'unchanged' otherwise. undefined when the key was claimed before.
+   * member has no other period open; 'unchanged' otherwise. Caps earlier periods as startBoostPeriod does. undefined
+   * when the key was claimed before.
    */
   reopenBoostPeriod(key: string, input: BoostPeriodReopen): Promise<BoostPeriodResult | undefined>;
 }
