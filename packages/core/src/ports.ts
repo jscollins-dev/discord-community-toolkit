@@ -195,8 +195,10 @@ export interface Store {
   /** The member's boost period that started at `startedAt`, open or closed. There is at most one per start. */
   boostPeriod(guildId: Snowflake, userId: Snowflake, startedAt: Date): Promise<BoostPeriod | undefined>;
   /**
-   * Opens a boost period, only if the member has none open and none with the same start (checked in the same
-   * transaction; in SQL a partial unique index on the open period and a unique index on the start). When it opens
+   * Opens a boost period, only if the member has none open, none with the same start, and none that started later
+   * (open or closed: a member's boost start only moves forward, so an older start is from a stale event). All three
+   * are checked in the same transaction (in SQL a partial unique index on the open period and a unique index on the
+   * start, plus a read of the member's latest start under a lock). A refused open writes nothing. When it opens
    * one, any earlier period of the member that ended after input.startedAt is capped to end then, in the same
    * transaction: an end observed late (a REST check or an end dispatch received after the new boost began) never
    * leaves two periods overlapping. undefined when the key was claimed before.
@@ -210,7 +212,8 @@ export interface Store {
   endBoostPeriod(key: string, input: BoostPeriodEnd): Promise<BoostPeriodResult | undefined>;
   /**
    * Clears endedAt on the member's period that started at input.startedAt, only if it ended at input.endedAt, was not
-   * superseded, and the member has no other period open; 'unchanged' otherwise. Caps earlier periods as startBoostPeriod does. undefined
+   * superseded, the member has no other period open, and no period of the member started later; 'unchanged'
+   * otherwise. Caps earlier periods as startBoostPeriod does. undefined
    * when the key was claimed before.
    */
   reopenBoostPeriod(key: string, input: BoostPeriodReopen): Promise<BoostPeriodResult | undefined>;

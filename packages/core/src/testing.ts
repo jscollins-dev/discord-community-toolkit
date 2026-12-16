@@ -50,6 +50,9 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
   const openBoostAt = (guildId: Snowflake, userId: Snowflake) => boosts.findIndex((b) => b.guildId === guildId && b.userId === userId && b.endedAt === null);
   const boostAt = (guildId: Snowflake, userId: Snowflake, startedAt: Date) =>
     boosts.findIndex((b) => b.guildId === guildId && b.userId === userId && b.startedAt.getTime() === startedAt.getTime());
+  /** True when the member has a period that started after startedAt (open or closed): a member's boost start only moves forward. */
+  const laterBoostExists = (guildId: Snowflake, userId: Snowflake, startedAt: Date) =>
+    boosts.some((b) => b.guildId === guildId && b.userId === userId && b.startedAt.getTime() > startedAt.getTime());
   /** An end observed after a later boost began is moved back to that boost's start, so no two periods overlap. */
   const capEarlierBoosts = (guildId: Snowflake, userId: Snowflake, startedAt: Date) => {
     boosts.forEach((b, i) => {
@@ -275,7 +278,10 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
     async startBoostPeriod(key, input) {
       if (claimed.has(key)) return undefined;
       const row: BoostPeriod = copy({ guildId: input.guildId, userId: input.userId, startedAt: input.startedAt, endedAt: null });
-      const free = openBoostAt(input.guildId, input.userId) === -1 && boostAt(input.guildId, input.userId, input.startedAt) === -1;
+      const free =
+        openBoostAt(input.guildId, input.userId) === -1 &&
+        boostAt(input.guildId, input.userId, input.startedAt) === -1 &&
+        !laterBoostExists(input.guildId, input.userId, input.startedAt);
       const result = free ? ({ result: 'written' } as const) : ({ result: 'unchanged' } as const);
       claimForRecord(key, result);
       if (result.result === 'written') {
@@ -306,6 +312,7 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
         closed !== undefined &&
         closed.endedAt?.getTime() === input.endedAt.getTime() &&
         !supersededBoosts.has(boostId(input.guildId, input.userId, input.startedAt)) &&
+        !laterBoostExists(input.guildId, input.userId, input.startedAt) &&
         openBoostAt(input.guildId, input.userId) === -1;
       const result = matches ? ({ result: 'written' } as const) : ({ result: 'unchanged' } as const);
       claimForRecord(key, result);
