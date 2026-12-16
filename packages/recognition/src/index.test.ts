@@ -357,7 +357,7 @@ describe('reconciling open periods after a fresh Gateway session', () => {
     return { recognition, batches };
   };
 
-  it('closes departed and lapsed boosters at the check time and opens a newer boost silently', async () => {
+  it('closes departed and lapsed boosters at the check time, and a restarted boost at its new start, opening nothing', async () => {
     const { w, lookup, restartedAt } = await seeded();
     const { recognition, batches } = reconcile(w, lookup);
     await recognition.onSessionStarted();
@@ -366,22 +366,31 @@ describe('reconciling open periods after a fresh Gateway session', () => {
       [`${userId}:${t0.toISOString()}`]: null,
       [`${others.gone}:${t0.toISOString()}`]: minutes(1_000).toISOString(),
       [`${others.stopped}:${t0.toISOString()}`]: minutes(1_000).toISOString(),
+      // The new boost is left to the member's next update, which records it (and thanks them if it is recent).
       [`${others.restarted}:${t0.toISOString()}`]: restartedAt.toISOString(),
-      [`${others.restarted}:${restartedAt.toISOString()}`]: null,
       [`${others.unread}:${t0.toISOString()}`]: null,
     });
     expect(w.sent).toEqual([]);
   });
 
-  it('never thanks, even a boost that started moments ago', async () => {
+  it('only closes: never opens, reopens or thanks, even for a boost that started moments ago', async () => {
     const { w } = await seeded();
     const { recognition, batches } = reconcile(w, async () => ({ inGuild: true, premiumSince: minutes(999) }));
     await recognition.onSessionStarted();
-    expect(batches).toEqual(Array(5).fill([expect.objectContaining({ kind: 'endBoostPeriod' }), expect.objectContaining({ kind: 'startBoostPeriod' })]));
+    expect(batches).toEqual(Array(5).fill([expect.objectContaining({ kind: 'endBoostPeriod', endedAt: minutes(999) })]));
+    expect(w.store.boostPeriods().filter((p) => p.endedAt === null)).toEqual([]);
     expect(w.sent).toEqual([]);
-    expect(await reconcileBoostPeriod(guildId, userId, { inGuild: true, premiumSince: minutes(1_000) }, ctx(w))).not.toContainEqual(
-      expect.objectContaining({ kind: 'sendChannelMessage' }),
-    );
+  });
+
+  it('changes nothing unless the period looked up is still the open one', async () => {
+    const w = world(minutes(1));
+    await run(w, updated(t0));
+    const [a] = w.store.boostPeriods();
+    w.now = minutes(100);
+    await run(w, updated(minutes(90)));
+    expect(await reconcileBoostPeriod(a!, { inGuild: false }, ctx(w))).toEqual([]);
+    expect(await reconcileBoostPeriod({ ...a!, startedAt: minutes(90) }, { inGuild: true, premiumSince: minutes(90) }, ctx(w))).toEqual([]);
+    expect(await reconcileBoostPeriod({ ...a!, startedAt: minutes(90) }, { inGuild: true, premiumSince: t0 }, ctx(w))).toEqual([]);
   });
 
   it('is skipped by pause-automation and full-stop, and keeps its records live in dry-run', async () => {
@@ -402,7 +411,7 @@ describe('reconciling open periods after a fresh Gateway session', () => {
     const { recognition, batches } = reconcile(w, lookup, NORMAL, off);
     await recognition.onSessionStarted();
     expect(batches).toEqual([]);
-    expect(await reconcileBoostPeriod(guildId, userId, { inGuild: false }, ctx(w, off))).toEqual([]);
+    expect(await reconcileBoostPeriod({ guildId, userId, startedAt: t0, endedAt: null }, { inGuild: false }, ctx(w, off))).toEqual([]);
   });
 });
 
@@ -448,6 +457,48 @@ describe('reconciliation and live events in one queue', () => {
     expect(w.sent).toEqual([{ channelId: recognitionChannel, text: boostThanksText(userId) }]);
   });
 
+  it('drops the result of a check a newer fresh session replaced, and of a check overtaken by a live update', async () => {
+    const w = world(minutes(1));
+    await w.store.startBoostPeriod('seed', { guildId, userId, startedAt: t0 });
+    w.now = minutes(100);
+    const releases: (() => void)[] = [];
+    const lookup: BoostLookup = () => new Promise((resolve) => releases.push(() => resolve({ inGuild: true, premiumSince: null })));
+    const recognition = createBoostRecognition({ ...ctx(w), lookup, run: async (effects) => void (await execute(w, effects)) });
+    const first = recognition.onSessionStarted();
+    while (releases.length < 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    const second = recognition.onSessionStarted();
+    while (releases.length < 2) await new Promise((resolve) => setTimeout(resolve, 0));
+    // B starts and is thanked live while both lookups are out; then both answer "not boosting" (read before B).
+    const b = minutes(99);
+    await recognition.onMemberUpdated({ ...updated(b), receivedAt: minutes(100) } as MemberUpdated);
+    releases[0]!();
+    releases[1]!();
+    await Promise.all([first, second]);
+    expect(periods(w)).toEqual([
+      { startedAt: t0.toISOString(), endedAt: b.toISOString() },
+      { startedAt: b.toISOString(), endedAt: null },
+    ]);
+    expect(w.sent).toHaveLength(1);
+  });
+
+  it('drops the result of a replaced check even when no event arrived', async () => {
+    const w = world(minutes(1));
+    await w.store.startBoostPeriod('seed', { guildId, userId, startedAt: t0 });
+    w.now = minutes(100);
+    const answers = [{ inGuild: false } as const, { inGuild: true, premiumSince: t0 }];
+    const releases: (() => void)[] = [];
+    const lookup: BoostLookup = () => new Promise((resolve) => { const answer = answers[releases.length]; releases.push(() => resolve(answer)); });
+    const recognition = createBoostRecognition({ ...ctx(w), lookup, run: async (effects) => void (await execute(w, effects)) });
+    const first = recognition.onSessionStarted();
+    while (releases.length < 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    const second = recognition.onSessionStarted();
+    while (releases.length < 2) await new Promise((resolve) => setTimeout(resolve, 0));
+    releases[0]!();
+    releases[1]!();
+    await Promise.all([first, second]);
+    expect(periods(w)).toEqual([{ startedAt: t0.toISOString(), endedAt: null }]);
+  });
+
   it('applies a REST result when no event about the member arrived after its lookup started', async () => {
     const { w, recognition, reconciled, release } = await racing({ inGuild: true, premiumSince: null });
     // An event about someone else does not hold it back.
@@ -455,6 +506,49 @@ describe('reconciliation and live events in one queue', () => {
     release();
     await Promise.all([reconciled, other]);
     expect(periods(w)).toEqual([{ startedAt: t0.toISOString(), endedAt: minutes(100).toISOString() }]);
+  });
+});
+
+describe('an end observed after the next boost began', () => {
+  it('is capped at the next boost\'s start when that boost opens: from a REST "not boosting" read', async () => {
+    const w = world(minutes(1));
+    await run(w, updated(t0));
+    const [a] = w.store.boostPeriods();
+    // The reconnect check reads "not boosting" at 100; B started at 95, and its update arrives at 101.
+    w.now = minutes(100);
+    await execute(w, await reconcileBoostPeriod(a!, { inGuild: true, premiumSince: null }, ctx(w)));
+    w.now = minutes(101);
+    await run(w, updated(minutes(95)));
+    expect(periods(w)).toEqual([
+      { startedAt: t0.toISOString(), endedAt: minutes(95).toISOString() },
+      { startedAt: minutes(95).toISOString(), endedAt: null },
+    ]);
+  });
+
+  it('is capped at the next boost\'s start when that boost opens: from a Gateway end received late', async () => {
+    const w = world(minutes(1));
+    await run(w, updated(t0));
+    w.now = minutes(101);
+    await run(w, updated(null, minutes(100)));
+    await run(w, updated(minutes(95)));
+    expect(periods(w)).toEqual([
+      { startedAt: t0.toISOString(), endedAt: minutes(95).toISOString() },
+      { startedAt: minutes(95).toISOString(), endedAt: null },
+    ]);
+  });
+
+  it('is capped when a stale end is undone by reopening the next boost', async () => {
+    const w = world(minutes(1));
+    // B (from 300) closed by a stale end at 400; an older A recorded after it, and ended late at 500.
+    await w.store.startBoostPeriod('b', { guildId, userId, startedAt: minutes(300) });
+    await w.store.endBoostPeriod('b-end', { guildId, userId, startedAt: minutes(300), endedAt: minutes(400) });
+    await w.store.startBoostPeriod('a', { guildId, userId, startedAt: t0 });
+    await w.store.endBoostPeriod('a-end', { guildId, userId, startedAt: t0, endedAt: minutes(500) });
+    expect(await w.store.reopenBoostPeriod('b-reopen', { guildId, userId, startedAt: minutes(300), endedAt: minutes(400) })).toEqual({ result: 'written' });
+    expect(periods(w)).toEqual([
+      { startedAt: minutes(300).toISOString(), endedAt: null },
+      { startedAt: t0.toISOString(), endedAt: minutes(300).toISOString() },
+    ]);
   });
 });
 

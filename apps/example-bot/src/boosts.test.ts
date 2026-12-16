@@ -5,7 +5,7 @@ import { exampleConfig } from '@dctk/config/examples';
 import { readPortOf, type DiscordPort, type MemberLeft, type MemberUpdated } from '@dctk/core';
 import { createMemoryStore } from '@dctk/core/testing';
 import { attachGatewayEvents, createExecutor } from '@dctk/discord-node';
-import { createBoostRecognition } from '@dctk/recognition';
+import { createBoostRecognition, type BoostLookup } from '@dctk/recognition';
 import { Events, GatewayDispatchEvents, type Client } from 'discord.js';
 import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
@@ -29,7 +29,7 @@ const unguarded: Strip = (event) => {
   return rest as typeof event;
 };
 
-function app(opts: { guard: boolean }) {
+function app(opts: { guard: boolean; lookup?: BoostLookup }) {
   const client = new EventEmitter() as unknown as Client;
   const store = createMemoryStore();
   const posts: string[] = [];
@@ -50,14 +50,16 @@ function app(opts: { guard: boolean }) {
     config,
     clock: { now: () => new Date() },
     read: readPortOf(store),
-    lookup: async () => undefined,
+    lookup: (guildId, userId) => (opts.lookup ?? (async () => undefined))(guildId, userId),
     run: async (effects) => void (await executor.execute(effects, 'automated')),
   });
   const pass = opts.guard ? <E,>(e: E) => e : unguarded;
   attachGatewayEvents(client, config, {
     onMemberUpdated: (e) => void pending.push(recognition.onMemberUpdated(pass(e))),
     onMemberLeft: (e) => void pending.push(recognition.onMemberLeft(pass(e))),
+    onSessionStarted: () => void checks.push(recognition.onSessionStarted()),
   });
+  const checks: Promise<void>[] = [];
 
   let sequence = 0;
   const raw = (t: string, d: unknown, s = ++sequence) => {
@@ -76,8 +78,11 @@ function app(opts: { guard: boolean }) {
   const remove = (s?: number) => raw(GatewayDispatchEvents.GuildMemberRemove, { guild_id: guild, user: { id: user } }, s);
   const open = () => store.boostPeriods().filter((p) => p.endedAt === null).map((p) => p.startedAt.toISOString());
 
-  raw(GatewayDispatchEvents.Ready, { session_id: 'session-1' });
-  return { store, posts, update, remove, settle, open };
+  const ready = (sessionId: string) => raw(GatewayDispatchEvents.Ready, { session_id: sessionId });
+  const periods = () => store.boostPeriods().map((p) => [p.startedAt.toISOString(), p.endedAt?.toISOString() ?? null]);
+
+  ready('session-1');
+  return { store, posts, update, remove, settle, open, ready, periods, checks };
 }
 
 describe('booster recognition through the Gateway listener', () => {
@@ -126,6 +131,80 @@ describe('booster recognition through the Gateway listener', () => {
       expect(w.open()).toEqual([B.toISOString()]);
       expect(w.store.boostPeriods().filter((p) => p.startedAt.getTime() === B.getTime())).toHaveLength(1);
       expect(w.posts).toHaveLength(thanked);
+    }
+  });
+
+  it('a reconnect check replaced by a newer READY does not close the boost a live update opened meanwhile', async () => {
+    // Codex round 3, finding 1: READY 1 and READY 2 each look A up; B opens live; both lookups then answer "not boosting".
+    const answers: (() => void)[] = [];
+    const lookup: BoostLookup = () => new Promise((resolve) => answers.push(() => resolve({ inGuild: true, premiumSince: null })));
+    const w = app({ guard: true, lookup });
+    w.update(A);
+    await w.settle();
+    w.ready('session-2');
+    while (answers.length < 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    w.ready('session-3');
+    while (answers.length < 2) await new Promise((resolve) => setTimeout(resolve, 0));
+    w.update(B);
+    await w.settle();
+    answers[0]!();
+    answers[1]!();
+    await Promise.all(w.checks);
+    await w.settle();
+    expect(w.periods()).toEqual([
+      [A.toISOString(), B.toISOString()],
+      [B.toISOString(), null],
+    ]);
+    expect(w.posts).toHaveLength(2);
+  });
+
+  it('a reconnect check that reads B before B\'s update arrives closes A only, and the live update opens and thanks B', async () => {
+    // Codex round 3, finding 2: REST already shows B; B's dispatch comes after the check is applied.
+    let restSaysB = false;
+    const w = app({ guard: true, lookup: async () => (restSaysB ? { inGuild: true, premiumSince: B } : undefined) });
+    w.update(A);
+    await w.settle();
+    restSaysB = true;
+    w.ready('session-2');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.all(w.checks);
+    expect(w.periods()).toEqual([[A.toISOString(), B.toISOString()]]);
+    expect(w.posts).toHaveLength(1);
+
+    w.update(B);
+    await w.settle();
+    expect(w.periods()).toEqual([
+      [A.toISOString(), B.toISOString()],
+      [B.toISOString(), null],
+    ]);
+    expect(w.posts).toHaveLength(2);
+  });
+
+  it('an end observed late is capped at the next boost\'s start, from a REST read or from a Gateway end', async () => {
+    // Codex round 3, finding 3: A is closed at observation time, after B began; B's update arrives later.
+    const restEnd = app({ guard: true, lookup: async () => ({ inGuild: true, premiumSince: null }) });
+    restEnd.update(A);
+    await restEnd.settle();
+    restEnd.ready('session-2');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.all(restEnd.checks);
+    restEnd.update(B);
+    await restEnd.settle();
+
+    const gatewayEnd = app({ guard: true });
+    gatewayEnd.update(A);
+    await gatewayEnd.settle();
+    gatewayEnd.update(null);
+    await gatewayEnd.settle();
+    gatewayEnd.update(B);
+    await gatewayEnd.settle();
+
+    for (const w of [restEnd, gatewayEnd]) {
+      expect(w.periods()).toEqual([
+        [A.toISOString(), B.toISOString()],
+        [B.toISOString(), null],
+      ]);
+      expect(w.posts).toHaveLength(2);
     }
   });
 });
