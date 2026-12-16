@@ -8,8 +8,9 @@ export function isModerator(actor: ActorFacts, moderatorRoles: readonly Snowflak
 }
 
 /**
- * Why the bot must not act on this member, or undefined when it may. Covers moderators (Developer, Master
- * Tester), the bot itself, the server owner, and anyone whose highest role is at or above the bot's.
+ * Why the bot must not act on this member, or undefined when it may. Covers moderators (members holding one of
+ * the configured moderator roles), the bot itself, the server owner, and anyone whose highest role is at or
+ * above the bot's.
  */
 export function hierarchyRefusal(
   event: CommandInvoked,
