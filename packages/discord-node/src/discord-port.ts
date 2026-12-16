@@ -59,9 +59,13 @@ export function createDiscordJsPort(client: Client): DiscordPort {
       return before;
     },
     async sendDirectMessage({ guildId, userId, content }) {
-      // A DM arrives outside the server, so say which server it is about. No name, no header: the text still stands.
+      // A DM arrives outside the server, so a bold first line names the server it is about. Discord's DM header
+      // already shows the bot's name, so the line is left out when that name matches the server's (trimmed, any
+      // case). No server name (fetch failed): no line, the text still stands.
       const name = await client.guilds.fetch(guildId).then((g) => g.name, () => undefined);
-      const text = name ? `**${name}**\n${content}` : content;
+      const botName = client.user ? (client.user.globalName ?? client.user.username) : undefined;
+      const same = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+      const text = name && !(botName && same(botName, name)) ? `**${name}**\n${content}` : content;
       await client.users.send(userId, { content: text, allowedMentions: NO_MENTIONS });
     },
     async sendMessage({ channelId, content, buttons }) {
