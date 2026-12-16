@@ -7,10 +7,11 @@
  */
 import { initialAutomodState, runAutomod, type AutomodState } from '@dctk/automod';
 import { exampleConfig } from '@dctk/config/examples';
-import { killSwitchOf, readPortOf, systemClock, type Effect, type MemberJoined, type MemberLeft, type MemberUpdated, type MessageCreated } from '@dctk/core';
+import { killSwitchOf, readPortOf, systemClock, type Effect, type MemberJoined, type MessageCreated } from '@dctk/core';
 import { createMemoryStore } from '@dctk/core/testing';
 import {
   attachGatewayEvents,
+  fetchMemberBoostState,
   createDiscordJsPort,
   createExecutor,
   createGatewayClient,
@@ -18,7 +19,7 @@ import {
   safeError,
   startReadyz,
 } from '@dctk/discord-node';
-import { handleBoostEvent } from '@dctk/recognition';
+import { createBoostRecognition } from '@dctk/recognition';
 import { queueButtons, queueText } from '@dctk/reports';
 
 const token = process.env['DISCORD_TOKEN'];
@@ -55,19 +56,18 @@ const automod = (event: MessageCreated | MemberJoined) => {
   automodState = result.state;
   return runAutomated(result.effects);
 };
-// Booster recognition: member updates and leaves, one at a time so a member's end and restart stay in order.
-// Automated, so pause-automation and full-stop skip both the thank-you and the record.
-let recognitionChain: Promise<unknown> = Promise.resolve();
-const recognition = (event: MemberUpdated | MemberLeft) => {
-  const next = recognitionChain.then(async () =>
-    runAutomated(await handleBoostEvent(event, { config, clock: systemClock, read: readPortOf(store) })),
-  );
-  recognitionChain = next.catch(() => undefined);
-  return next;
-};
+// Booster recognition: member updates, leaves, and a silent check of open boosts after each fresh Gateway session,
+// one at a time. Automated, so pause-automation and full-stop skip both the thank-you and the record.
+const recognition = createBoostRecognition({
+  config,
+  clock: systemClock,
+  read: readPortOf(store),
+  lookup: (guildId, userId) => fetchMemberBoostState(gateway.client, guildId, userId),
+  run: runAutomated,
+});
 attachGatewayEvents(gateway.client, config, {
   ...(config.modules.automod.enabled ? { onMessageCreated: automod, onMemberJoined: automod } : {}),
-  ...(config.modules.recognition.enabled ? { onMemberUpdated: recognition, onMemberLeft: recognition } : {}),
+  ...(config.modules.recognition.enabled ? recognition : {}),
 });
 
 const readyz = await startReadyz({

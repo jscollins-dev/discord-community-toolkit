@@ -145,7 +145,8 @@ interface ApplyContext extends ExecutorDeps, SharedState {
  *   wait, with no await in between) the mode is read again; full-stop, or pause-automation for automated batches,
  *   stops it there. Bookkeeping for an action already taken (its case and that case's mod-log line) still runs.
  * - Dependencies: an effect runs only if its dependsOn was applied, in this batch or an earlier run of it. A replayed
- *   record returns its original result: applied satisfies dependents, refused keeps them blocked.
+ *   record returns its original result: applied satisfies dependents, refused keeps them blocked. Exception: a
+ *   replayed boost start satisfies nothing, so a thank-you posts only from the run that opened the period.
  * - DMs are best-effort: a failure is recorded on the case (metadata.dm) and fails nothing else.
  */
 export function createExecutor(deps: ExecutorDeps): Executor {
@@ -406,7 +407,12 @@ async function apply(effect: Effect, ctx: ApplyContext): Promise<EffectOutcome> 
         effect.kind === 'startBoostPeriod'
           ? await store.startBoostPeriod(key, { guildId: effect.guildId, userId: effect.userId, startedAt: effect.startedAt })
           : await store.endBoostPeriod(key, { guildId: effect.guildId, userId: effect.userId, startedAt: effect.startedAt, endedAt: effect.endedAt });
-      if (!result) return replayedRecord(effect, store);
+      if (!result) {
+        // A period opened by an earlier run (live, dry-run, or a replay of this batch) never authorizes a thank-you:
+        // only the run that opens it may post. A replayed end still lets the restart that depends on it open.
+        const replayed = await replayedRecord(effect, store);
+        return effect.kind === 'startBoostPeriod' ? { ...replayed, alreadyApplied: false } : replayed;
+      }
       // unchanged: already open (or no longer open), so a thank-you that depends on it is not posted.
       return result.result === 'written' ? { effect, status: 'applied' } : { effect, status: 'refused', detail: result };
     }

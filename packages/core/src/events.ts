@@ -42,6 +42,11 @@ export interface MemberUpdated {
   readonly userId: Snowflake;
   /** When the member's current boost started, or null when they are not boosting. */
   readonly premiumSince: Date | null;
+  /**
+   * When the adapter received the update, before any queue: the 15-minute thank-you rule and a boost's end time use
+   * it. A replay of the same delivered event carries the same time.
+   */
+  readonly receivedAt: Date;
 }
 
 /** A member left the guild, was kicked or was banned. */
@@ -50,6 +55,8 @@ export interface MemberLeft {
   readonly eventId: string;
   readonly guildId: Snowflake;
   readonly userId: Snowflake;
+  /** When the adapter received the removal, before any queue: an open boost period ends at this time. */
+  readonly receivedAt: Date;
 }
 
 /** Who ran a command or pressed a button. Role IDs come from the interaction, so no member cache is needed. */

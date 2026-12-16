@@ -182,6 +182,12 @@ export interface BoostPeriodEnd extends BoostPeriodStart {
 }
 
 /**
+ * A member's boost state as Discord reports it now (from the REST API), for reconciling open periods after a fresh
+ * Gateway session. undefined from a lookup means it could not be read: nothing is changed on a guess.
+ */
+export type MemberBoostState = { readonly inGuild: false } | { readonly inGuild: true; readonly premiumSince: Date | null };
+
+/**
  * written: the period was opened or closed. unchanged: nothing to do (a period was already open when starting, or
  * the period to close was not open), so effects that depend on it do not run.
  */

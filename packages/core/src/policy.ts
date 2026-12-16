@@ -178,6 +178,8 @@ function dryRunVersion(effect: Effect): Effect | undefined {
     guildId,
     channelId: modLog.channelId,
     text: `${DRY_RUN_MARKER} ${modLog.summary}`,
+    // Keeps the gate: a booster thank-you's preview shows only if the live period write it depends on applies.
+    ...(effect.dependsOn !== undefined ? { dependsOn: effect.dependsOn } : {}),
   });
   switch (effect.kind) {
     case 'sendModLog':

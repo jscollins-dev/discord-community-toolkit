@@ -5,6 +5,8 @@ import type { Snowflake } from '@dctk/core';
  * @dctk/core; the app's validated config satisfies it.
  */
 export interface RecognitionConfig {
+  /** The guild whose open boost periods are reconciled after a fresh Gateway session. */
+  readonly guildId: Snowflake;
   /** Where a dry-run thank-you is shown instead, with the marker. */
   readonly channels: { readonly modLog: Snowflake };
   readonly modules: {

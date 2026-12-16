@@ -52,6 +52,7 @@ export {
   type BoostPeriodStart,
   type BoostPeriodEnd,
   type BoostPeriodResult,
+  type MemberBoostState,
 } from './records.js';
 export {
   planEffects,

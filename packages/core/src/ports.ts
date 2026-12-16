@@ -189,6 +189,8 @@ export interface Store {
 
   /** The member's boost period that has not ended, if any. There is at most one per member. */
   openBoostPeriod(guildId: Snowflake, userId: Snowflake): Promise<BoostPeriod | undefined>;
+  /** Every boost period in the guild that has not ended (one per boosting member, so few rows). */
+  openBoostPeriods(guildId: Snowflake): Promise<readonly BoostPeriod[]>;
   /**
    * Opens a boost period, only if the member has none open (checked in the same transaction; in SQL a partial
    * unique index on the open period). undefined when the key was claimed before.
@@ -219,6 +221,7 @@ const READ_METHODS = [
   'lastReportAt',
   'isReportIntakeMuted',
   'openBoostPeriod',
+  'openBoostPeriods',
 ] as const satisfies readonly (keyof Store)[];
 
 /**
@@ -238,5 +241,6 @@ export function readPortOf(store: Store): ReadPort {
     lastReportAt: store.lastReportAt.bind(store),
     isReportIntakeMuted: store.isReportIntakeMuted.bind(store),
     openBoostPeriod: store.openBoostPeriod.bind(store),
+    openBoostPeriods: store.openBoostPeriods.bind(store),
   });
 }

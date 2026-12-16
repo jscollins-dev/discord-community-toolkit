@@ -919,8 +919,12 @@ describe('boost recognition effects', () => {
     const { executor, store, calls } = setup();
     const first = await executor.execute([start, thanks], 'automated');
     expect(first.outcomes.map((o) => o.status)).toEqual(['applied', 'applied']);
+    // A replayed start authorizes nothing: only the run that opened the period may post.
     const replay = await executor.execute([start, thanks], 'automated');
-    expect(replay.outcomes.map((o) => o.status)).toEqual(['duplicate', 'duplicate']);
+    expect(replay.outcomes.map((o) => [o.status, o.why])).toEqual([
+      ['duplicate', undefined],
+      ['skipped', 'dependency-skipped'],
+    ]);
     expect(calls).toEqual([{ method: 'sendMessage', input: { channelId: RECOGNITION, content: `Thanks for boosting the server, <@${TARGET}>.` } }]);
     expect(store.boostPeriods()).toEqual([{ guildId: G, userId: TARGET, startedAt, endedAt: null }]);
   });
@@ -960,6 +964,42 @@ describe('boost recognition effects', () => {
       { method: 'sendMessage', input: { channelId: MOD_LOG, content: `[DRY RUN] Booster thank-you, not posted in <#${RECOGNITION}>: Thanks for boosting the server, <@${TARGET}>.` } },
     ]);
     expect(store.boostPeriods()).toHaveLength(1);
+  });
+
+  it('in dry-run shows no preview when the store refuses the start (a period already open)', async () => {
+    const { executor, store, calls } = setup({ mode: { dryRun: true } });
+    await store.startBoostPeriod('earlier', { guildId: G, userId: TARGET, startedAt: new Date(0) });
+    const result = await executor.execute([start, thanks], 'automated');
+    expect(result.outcomes.map((o) => [o.effect.kind, o.status])).toEqual([
+      ['startBoostPeriod', 'refused'],
+      ['sendModLog', 'skipped'],
+    ]);
+    expect(calls).toEqual([]);
+  });
+
+  it('does not thank, live, a boost first recorded in dry-run and since ended, when its start is replayed', async () => {
+    const { store, executor: dryRun } = setup({ mode: { dryRun: true } });
+    await dryRun.execute([start, thanks], 'automated');
+    const end: Effect = {
+      kind: 'endBoostPeriod',
+      idempotencyKey: `${key}:end`,
+      reason: 'Server boost ended',
+      guildId: G,
+      userId: TARGET,
+      startedAt,
+      endedAt: new Date(startedAt.getTime() + 60_000),
+    };
+    await dryRun.execute([end], 'automated');
+
+    // Dry-run turned off; the start is delivered again within the 15 minutes.
+    const { executor: live, calls } = setup({ store });
+    const replay = await live.execute([start, thanks], 'automated');
+    expect(replay.outcomes.map((o) => [o.effect.kind, o.status, o.why])).toEqual([
+      ['startBoostPeriod', 'duplicate', undefined],
+      ['sendChannelMessage', 'skipped', 'dependency-skipped'],
+    ]);
+    expect(calls).toEqual([]);
+    expect(store.boostPeriods()).toEqual([{ guildId: G, userId: TARGET, startedAt, endedAt: new Date(startedAt.getTime() + 60_000) }]);
   });
 
   it('with automation paused or fully stopped, neither records nor posts', async () => {

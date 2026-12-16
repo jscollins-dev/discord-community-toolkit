@@ -1,6 +1,15 @@
 import type { ToolkitConfig } from '@dctk/config';
-import type { MemberJoined, MemberLeft, MemberUpdated, MessageCreated } from '@dctk/core';
-import { Events, GatewayDispatchEvents, type Client, type GuildMember, type Message } from 'discord.js';
+import type { MemberBoostState, MemberJoined, MemberLeft, MemberUpdated, MessageCreated, Snowflake } from '@dctk/core';
+import {
+  Events,
+  GatewayDispatchEvents,
+  RESTJSONErrorCodes,
+  Routes,
+  type APIGuildMember,
+  type Client,
+  type GuildMember,
+  type Message,
+} from 'discord.js';
 import { consoleErrorLogger, safeError, type ErrorLogger } from './log.js';
 
 /** The parts of a discord.js Message the adapter reads. Content is read only when the config opts in. */
@@ -82,7 +91,7 @@ export interface MemberRemovePayload {
  * which needs the member cached: the bot keeps no member cache. Undefined when the payload does not say whether the
  * member boosts (premium_since absent or unreadable), so nothing is ended on a guess.
  */
-export function toMemberUpdated(data: MemberUpdatePayload): MemberUpdated | undefined {
+export function toMemberUpdated(data: MemberUpdatePayload, receivedAt: Date = new Date()): MemberUpdated | undefined {
   if (data.premium_since === undefined) return undefined;
   const premiumSince = data.premium_since === null ? null : new Date(data.premium_since);
   if (premiumSince !== null && Number.isNaN(premiumSince.getTime())) return undefined;
@@ -92,6 +101,7 @@ export function toMemberUpdated(data: MemberUpdatePayload): MemberUpdated | unde
     guildId: data.guild_id,
     userId: data.user.id,
     premiumSince,
+    receivedAt,
   };
 }
 
@@ -102,7 +112,26 @@ export function toMemberLeft(data: MemberRemovePayload, receivedAt: Date = new D
     eventId: `member.left:${data.guild_id}:${data.user.id}:${receivedAt.getTime()}`,
     guildId: data.guild_id,
     userId: data.user.id,
+    receivedAt,
   };
+}
+
+/**
+ * A member's boost state from the REST API (not the cache): not in the guild, or in it with premium_since. undefined
+ * when the request failed for another reason, so the caller changes nothing.
+ */
+export async function fetchMemberBoostState(client: Client, guildId: Snowflake, userId: Snowflake): Promise<MemberBoostState | undefined> {
+  try {
+    const raw = (await client.rest.get(Routes.guildMember(guildId, userId))) as APIGuildMember;
+    if (raw.premium_since === undefined) return undefined;
+    const premiumSince = raw.premium_since === null ? null : new Date(raw.premium_since);
+    if (premiumSince !== null && Number.isNaN(premiumSince.getTime())) return undefined;
+    return { inGuild: true, premiumSince };
+  } catch (error) {
+    const code = (error as { code?: unknown }).code;
+    if (code === RESTJSONErrorCodes.UnknownMember || code === RESTJSONErrorCodes.UnknownUser) return { inGuild: false };
+    return undefined;
+  }
 }
 
 export interface GatewayEventHandlers {
@@ -111,6 +140,11 @@ export interface GatewayEventHandlers {
   /** Member updates (boost state) and leaves. Need the Server Members intent: intentsFor adds it for recognition. */
   onMemberUpdated?(event: MemberUpdated): void | Promise<void>;
   onMemberLeft?(event: MemberLeft): void | Promise<void>;
+  /**
+   * A fresh Gateway session began (READY, not RESUMED): events while the bot was away were not replayed, so the
+   * app can reconcile what it stores (open boost periods) against Discord.
+   */
+  onSessionStarted?(): void | Promise<void>;
   /** Called when a handler throws, with sanitized facts only (see safeError). Defaults to the console. */
   onError?: ErrorLogger;
 }
@@ -138,25 +172,32 @@ export function attachGatewayEvents(client: Client, config: ToolkitConfig, handl
     run(event.kind, () => handlers.onMemberJoined?.(event));
   };
 
+  // Receipt time is read here, before the app's queue, so waiting in it moves neither the 15-minute rule nor an end.
   const onUpdate = (data: MemberUpdatePayload) => {
     if (data.guild_id !== config.guildId || !handlers.onMemberUpdated) return;
-    const event = toMemberUpdated(data);
+    const event = toMemberUpdated(data, new Date());
     if (event) run(event.kind, () => handlers.onMemberUpdated?.(event));
   };
   const onRemove = (data: MemberRemovePayload) => {
     if (data.guild_id !== config.guildId || !handlers.onMemberLeft) return;
-    const event = toMemberLeft(data);
+    const event = toMemberLeft(data, new Date());
     run(event.kind, () => handlers.onMemberLeft?.(event));
+  };
+  const onSessionReady = () => {
+    if (handlers.onSessionStarted) run('session.started', () => handlers.onSessionStarted?.());
   };
 
   client.on(Events.MessageCreate, onMessage);
   client.on(Events.GuildMemberAdd, onJoin);
   client.ws.on(GatewayDispatchEvents.GuildMemberUpdate, onUpdate);
   client.ws.on(GatewayDispatchEvents.GuildMemberRemove, onRemove);
+  // READY starts a new session (first connect, or after an invalid session); RESUMED replays what was missed instead.
+  client.ws.on(GatewayDispatchEvents.Ready, onSessionReady);
   return () => {
     client.off(Events.MessageCreate, onMessage);
     client.off(Events.GuildMemberAdd, onJoin);
     client.ws.off(GatewayDispatchEvents.GuildMemberUpdate, onUpdate);
     client.ws.off(GatewayDispatchEvents.GuildMemberRemove, onRemove);
+    client.ws.off(GatewayDispatchEvents.Ready, onSessionReady);
   };
 }

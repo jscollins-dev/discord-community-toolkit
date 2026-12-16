@@ -254,6 +254,9 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
     async openBoostPeriod(guildId, userId) {
       return copy(boosts[openBoostAt(guildId, userId)]);
     },
+    async openBoostPeriods(guildId) {
+      return copy(boosts.filter((b) => b.guildId === guildId && b.endedAt === null));
+    },
     async startBoostPeriod(key, input) {
       if (claimed.has(key)) return undefined;
       const row: BoostPeriod = copy({ guildId: input.guildId, userId: input.userId, startedAt: input.startedAt, endedAt: null });

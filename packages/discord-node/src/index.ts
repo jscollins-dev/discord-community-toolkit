@@ -5,6 +5,7 @@ export {
   toMemberJoined,
   toMemberUpdated,
   toMemberLeft,
+  fetchMemberBoostState,
   type GatewayEventHandlers,
   type MemberUpdatePayload,
   type MemberRemovePayload,
