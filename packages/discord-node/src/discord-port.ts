@@ -58,11 +58,9 @@ export function createDiscordJsPort(client: Client): DiscordPort {
       await channel.permissionOverwrites.edit(guild.roles.everyone, next, { reason: input.reason });
       return before;
     },
-    async sendDirectMessage({ guildId, userId, content }) {
-      // A DM arrives outside the server, so say which server it is about. No name, no header: the text still stands.
-      const name = await client.guilds.fetch(guildId).then((g) => g.name, () => undefined);
-      const text = name ? `**${name}**\n${content}` : content;
-      await client.users.send(userId, { content: text, allowedMentions: NO_MENTIONS });
+    async sendDirectMessage({ userId, content }) {
+      // Sent as is: Discord's DM header already names the bot, so no server-name line is added.
+      await client.users.send(userId, { content, allowedMentions: NO_MENTIONS });
     },
     async sendMessage({ channelId, content, buttons }) {
       const channel = await sendable(channelId);

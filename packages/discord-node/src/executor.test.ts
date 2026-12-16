@@ -547,7 +547,8 @@ describe('createDiscordJsPort', () => {
     for (const options of sent) expect(options).toMatchObject({ allowedMentions: { parse: [], repliedUser: false } });
     expect(sent[0]).toMatchObject({ components: [{ type: 1, components: [{ type: 2, custom_id: 'report.claim:1', style: 1 }] }] });
     expect(sent[1]).toMatchObject({ components: [] });
-    expect(sent[2]).toMatchObject({ content: '**Crescent Test**\nhi' });
+    // The DM is exactly the text passed in: no server-name line, even when the guild has a name.
+    expect((sent[2] as { content: string }).content).toBe('hi');
   });
 });
 
