@@ -34,6 +34,8 @@ const periodKey = (guildId: Snowflake, userId: Snowflake, startedAt: Date) => `r
  * Opening or reopening T also caps, in the same store transaction, any earlier period that ended after T (an end
  * observed late) to end at T, so periods never overlap.
  * premium_since only moves forward, so a T older than the open period's start is a stale event and changes nothing.
+ * The store holds to the same rule across all of a member's periods: it refuses to open or reopen T when any period of
+ * that member, open or closed, started after T. A refused open records nothing and posts no thank-you.
  */
 export async function handleBoostEvent(event: MemberUpdated | MemberLeft, ctx: BoostContext): Promise<readonly Effect[]> {
   if (!ctx.config.modules.recognition.enabled) return [];

@@ -19,9 +19,10 @@ built yet; see the roadmap below.
   twice), and Gateway replays are dropped by session and sequence. After a fresh Gateway session (not a resume) it
   checks each open boost over the REST API to close what ended while the bot was away; that check only closes
   periods, and yields to any newer READY or member event. A boost it closes because the member now boosts since a
-  later start is marked superseded and is never reopened, so a delayed update cannot bring it back. Opening a boost caps an earlier period that was seen to end
-  late at the new boost's start, so periods never overlap. Needs the privileged Server Members intent; no Message
-  Content.
+  later start is marked superseded and is never reopened, so a delayed update cannot bring it back. A member's boost
+  start only moves forward: a boost that started before one already recorded for that member is never opened or
+  reopened, and never thanked. Opening a boost caps an earlier period that was seen to end late at the new boost's
+  start, so periods never overlap. Needs the privileged Server Members intent; no Message Content.
 
 Later: account linking, role sync, applications, playtest sessions, bug reports and achievements.
 
