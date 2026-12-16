@@ -262,6 +262,8 @@ export const boostPeriods = pgTable(
     userId: text('user_id').notNull(),
     startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
     endedAt: timestamp('ended_at', { withTimezone: true }),
+    // Closed because Discord reported a later boost (the reconnect check): never reopened.
+    superseded: boolean('superseded').notNull().default(false),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },

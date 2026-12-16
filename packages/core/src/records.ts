@@ -179,10 +179,17 @@ export interface BoostPeriodStart {
 
 export interface BoostPeriodEnd extends BoostPeriodStart {
   readonly endedAt: Date;
+  /**
+   * The period lapsed because Discord's REST API reports a later boost: it is marked superseded in the same write, and
+   * is never reopened (an update delayed from before the later boost cannot bring it back).
+   */
+  readonly superseded?: boolean;
 }
 
 /** Reopens the member's period that started at `startedAt` and was closed at `endedAt` (the end it undoes). */
-export type BoostPeriodReopen = BoostPeriodEnd;
+export interface BoostPeriodReopen extends BoostPeriodStart {
+  readonly endedAt: Date;
+}
 
 /**
  * A member's boost state as Discord reports it now (from the REST API), for reconciling open periods after a fresh
@@ -193,7 +200,7 @@ export type MemberBoostState = { readonly inGuild: false } | { readonly inGuild:
 /**
  * written: the period was opened, closed or reopened. unchanged: nothing to do (a period was already open, or one
  * with that start exists, when starting; the period to close was not open; the period to reopen was not closed at
- * that time, or another is open), so effects that depend on it do not run.
+ * that time, was superseded, or another is open), so effects that depend on it do not run.
  */
 export type BoostPeriodResult = { readonly result: 'written' } | { readonly result: 'unchanged' };
 

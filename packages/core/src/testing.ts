@@ -44,6 +44,9 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
   const intakes = new Set<string>();
   const killSwitch = new Map<Snowflake, KillSwitchState>();
   const boosts: BoostPeriod[] = [];
+  /** (guildId, userId, start ms) of each period closed as superseded: never reopened. */
+  const supersededBoosts = new Set<string>();
+  const boostId = (guildId: Snowflake, userId: Snowflake, startedAt: Date) => `${guildId}\u0000${userId}\u0000${startedAt.getTime()}`;
   const openBoostAt = (guildId: Snowflake, userId: Snowflake) => boosts.findIndex((b) => b.guildId === guildId && b.userId === userId && b.endedAt === null);
   const boostAt = (guildId: Snowflake, userId: Snowflake, startedAt: Date) =>
     boosts.findIndex((b) => b.guildId === guildId && b.userId === userId && b.startedAt.getTime() === startedAt.getTime());
@@ -289,7 +292,10 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
       const matches = open !== undefined && open.startedAt.getTime() === input.startedAt.getTime();
       const result = matches ? ({ result: 'written' } as const) : ({ result: 'unchanged' } as const);
       claimForRecord(key, result);
-      if (open && matches) boosts[index] = { ...open, endedAt };
+      if (open && matches) {
+        boosts[index] = { ...open, endedAt };
+        if (input.superseded) supersededBoosts.add(boostId(input.guildId, input.userId, input.startedAt));
+      }
       return result;
     },
     async reopenBoostPeriod(key, input) {
@@ -297,7 +303,10 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
       const index = boostAt(input.guildId, input.userId, input.startedAt);
       const closed = boosts[index];
       const matches =
-        closed !== undefined && closed.endedAt?.getTime() === input.endedAt.getTime() && openBoostAt(input.guildId, input.userId) === -1;
+        closed !== undefined &&
+        closed.endedAt?.getTime() === input.endedAt.getTime() &&
+        !supersededBoosts.has(boostId(input.guildId, input.userId, input.startedAt)) &&
+        openBoostAt(input.guildId, input.userId) === -1;
       const result = matches ? ({ result: 'written' } as const) : ({ result: 'unchanged' } as const);
       claimForRecord(key, result);
       if (closed && matches) {

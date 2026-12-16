@@ -203,13 +203,14 @@ export interface Store {
    */
   startBoostPeriod(key: string, input: BoostPeriodStart): Promise<BoostPeriodResult | undefined>;
   /**
-   * Sets endedAt on the member's open period that started at input.startedAt; 'unchanged' when there is no such
-   * open period. undefined when the key was claimed before.
+   * Sets endedAt on the member's open period that started at input.startedAt, and marks it superseded in the same
+   * write when input.superseded is set; 'unchanged' when there is no such open period. undefined when the key was
+   * claimed before.
    */
   endBoostPeriod(key: string, input: BoostPeriodEnd): Promise<BoostPeriodResult | undefined>;
   /**
-   * Clears endedAt on the member's period that started at input.startedAt, only if it ended at input.endedAt and the
-   * member has no other period open; 'unchanged' otherwise. Caps earlier periods as startBoostPeriod does. undefined
+   * Clears endedAt on the member's period that started at input.startedAt, only if it ended at input.endedAt, was not
+   * superseded, and the member has no other period open; 'unchanged' otherwise. Caps earlier periods as startBoostPeriod does. undefined
    * when the key was claimed before.
    */
   reopenBoostPeriod(key: string, input: BoostPeriodReopen): Promise<BoostPeriodResult | undefined>;

@@ -25,7 +25,8 @@ const periodKey = (guildId: Snowflake, userId: Snowflake, startedAt: Date) => `r
  * - premium_since T, and the open period started earlier: the old boost lapsed. Close it at T (the latest it can
  *   have ended), then open T.
  * - premium_since T, nothing open, and a closed period started at T: a stale end closed a boost that still runs.
- *   Reopen it, without a thank-you.
+ *   Reopen it, without a thank-you. The store refuses if the reconnect check marked it superseded (REST showed a
+ *   later boost, so this update is from before it).
  * - premium_since T otherwise: open T. Thank the member in the boosts channel only if this opens the period and the
  *   update was received within RECENT_BOOST_MS of T (an existing booster first seen later, or a catch-up after a
  *   pause, is recorded silently).
@@ -42,7 +43,8 @@ export async function handleBoostEvent(event: MemberUpdated | MemberLeft, ctx: B
 
 /**
  * The reconnect check for one open period: closes it if Discord's REST API says the member left or stopped boosting
- * (at the check time), or boosts since a later start (at that start: the boost it was looked up for lapsed). It never
+ * (at the check time), or boosts since a later start (at that start, marked superseded: the boost it was looked up for
+ * lapsed, and is never reopened). It never
  * opens, reopens or thanks: a boost begun while the bot was away is recorded, and thanked if recent, by the member's
  * next update. Nothing happens unless `period` is still the member's open period, so a result read before a live
  * event changed the member's periods cannot undo that event.
@@ -55,7 +57,10 @@ export async function reconcileBoostPeriod(period: BoostPeriod, state: MemberBoo
   if (!state.inGuild) return [endEffect(guildId, userId, startedAt, ctx.clock.now(), 'Booster left the server')];
   if (!state.premiumSince) return [endEffect(guildId, userId, startedAt, ctx.clock.now(), 'Server boost ended')];
   // A later boost: the one looked up lapsed by then. The same or an older start changes nothing.
-  if (state.premiumSince.getTime() > startedAt.getTime()) return [endEffect(guildId, userId, startedAt, state.premiumSince, 'Server boost restarted')];
+  // Marked superseded, so a Gateway update delayed from before the later boost cannot reopen it.
+  if (state.premiumSince.getTime() > startedAt.getTime()) {
+    return [endEffect(guildId, userId, startedAt, state.premiumSince, 'Server boost restarted', true)];
+  }
   return [];
 }
 
@@ -224,8 +229,9 @@ async function convergeEffects(
 }
 
 /** Closes the period that started at startedAt. Keyed by its end time too, so a period reopened and closed again gets a new key. */
-function endEffect(guildId: Snowflake, userId: Snowflake, startedAt: Date, endedAt: Date, reason: string): Effect {
+function endEffect(guildId: Snowflake, userId: Snowflake, startedAt: Date, endedAt: Date, reason: string, superseded = false): Effect {
   return {
+    ...(superseded ? { superseded: true } : {}),
     kind: 'endBoostPeriod',
     idempotencyKey: `${periodKey(guildId, userId, startedAt)}:end:${endedAt.getTime()}`,
     reason,

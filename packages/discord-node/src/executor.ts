@@ -409,7 +409,7 @@ async function apply(effect: Effect, ctx: ApplyContext): Promise<EffectOutcome> 
         effect.kind === 'startBoostPeriod'
           ? await store.startBoostPeriod(key, period)
           : effect.kind === 'endBoostPeriod'
-            ? await store.endBoostPeriod(key, { ...period, endedAt: effect.endedAt })
+            ? await store.endBoostPeriod(key, { ...period, endedAt: effect.endedAt, ...(effect.superseded ? { superseded: true } : {}) })
             : await store.reopenBoostPeriod(key, { ...period, endedAt: effect.endedAt });
       if (!result) {
         // A period opened by an earlier run (live, dry-run, or a replay of this batch) never authorizes a thank-you:

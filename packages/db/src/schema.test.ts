@@ -48,6 +48,8 @@ describe('boost_periods', () => {
     const byName = new Map(columns(boostPeriods).map((c) => [c.name, c]));
     expect(byName.get('started_at')?.notNull).toBe(true);
     expect(byName.get('ended_at')?.notNull).toBe(false);
+    expect(byName.get('superseded')?.notNull).toBe(true);
+    expect(byName.get('superseded')?.hasDefault).toBe(true);
     expect(getTableConfig(boostPeriods).checks.map((c) => c.name)).toEqual(['boost_periods_ends_after_start']);
   });
 });
