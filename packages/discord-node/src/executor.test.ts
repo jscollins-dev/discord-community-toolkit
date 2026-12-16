@@ -547,8 +547,39 @@ describe('createDiscordJsPort', () => {
     for (const options of sent) expect(options).toMatchObject({ allowedMentions: { parse: [], repliedUser: false } });
     expect(sent[0]).toMatchObject({ components: [{ type: 1, components: [{ type: 2, custom_id: 'report.claim:1', style: 1 }] }] });
     expect(sent[1]).toMatchObject({ components: [] });
-    // The DM is exactly the text passed in: no server-name line, even when the guild has a name.
-    expect((sent[2] as { content: string }).content).toBe('hi');
+  });
+
+  describe('sendDirectMessage server-name line', () => {
+    const DM = 'You have been banned from the server by the moderators.\nReason: Repeated spam after warnings';
+
+    /** A port whose bot is `botName` in a guild named `guildName` (undefined: the guild fetch fails). */
+    const dmVia = async (botName: { globalName: string | null; username: string }, guildName: string | undefined) => {
+      const sent: { content: string }[] = [];
+      const client = {
+        user: botName,
+        users: { send: async (_id: string, options: { content: string }) => void sent.push(options) },
+        guilds: { fetch: async () => (guildName === undefined ? Promise.reject(new Error('unknown guild')) : { name: guildName }) },
+      } as unknown as Client;
+      await createDiscordJsPort(client).sendDirectMessage({ guildId: G, userId: TARGET, content: DM });
+      expect(sent).toHaveLength(1);
+      return sent[0]!.content;
+    };
+
+    it('leaves the line out when the bot name matches the server name', async () => {
+      expect(await dmVia({ globalName: 'Crescent Calling', username: 'crescentbot' }, 'Crescent Calling')).toBe(DM);
+    });
+
+    it('leaves the line out when the names differ only in case and surrounding space', async () => {
+      expect(await dmVia({ globalName: null, username: 'crescent calling' }, ' Crescent Calling ')).toBe(DM);
+    });
+
+    it('adds the line when the bot name differs from the server name', async () => {
+      expect(await dmVia({ globalName: 'Modbot', username: 'modbot' }, 'Crescent Calling')).toBe(`**Crescent Calling**\n${DM}`);
+    });
+
+    it('sends the text alone when the guild cannot be fetched', async () => {
+      expect(await dmVia({ globalName: 'Modbot', username: 'modbot' }, undefined)).toBe(DM);
+    });
   });
 });
 
