@@ -20,10 +20,12 @@ const OPTION_TYPE = {
 } as const satisfies Record<CommandOptionType, ApplicationCommandOptionType>;
 
 /**
- * Who sees a 'moderator' command by default: members with Timeout Members. Server admins can change this in
- * Discord's settings, so it only hides the command; the handler's moderator-role check is the real guard.
+ * Who sees a 'moderator' command by default: members with Manage Messages. Not Timeout Members, because a
+ * server that locks native kick, timeout and ban down to the bot takes that permission away from its moderator
+ * roles. Server admins can change this in Discord's settings, so it only hides the command; the handler's
+ * moderator-role check is the real guard.
  */
-export const MODERATOR_DEFAULT_PERMISSIONS = PermissionFlagsBits.ModerateMembers;
+export const MODERATOR_DEFAULT_PERMISSIONS = PermissionFlagsBits.ManageMessages;
 
 const NAME = /^[-_\p{Ll}\p{Lo}\p{N}]{1,32}$/u;
 

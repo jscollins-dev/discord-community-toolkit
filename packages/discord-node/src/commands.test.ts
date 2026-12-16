@@ -51,8 +51,8 @@ describe('commandJson', () => {
     expect(json.options?.[2]).toMatchObject({ min_value: 0, max_value: 7 });
   });
 
-  it('hides moderator commands from members without Timeout Members, and not member commands', () => {
-    expect(commandJson(ban).default_member_permissions).toBe(PermissionFlagsBits.ModerateMembers.toString());
+  it('hides moderator commands from members without Manage Messages, and not member commands', () => {
+    expect(commandJson(ban).default_member_permissions).toBe(PermissionFlagsBits.ManageMessages.toString());
     expect(commandJson(report).default_member_permissions).toBeNull();
   });
 
