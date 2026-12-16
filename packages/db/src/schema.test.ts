@@ -37,6 +37,13 @@ describe('boost_periods', () => {
     expect(open?.config.where).toBeDefined();
   });
 
+  it('keeps one row per member and boost start', () => {
+    const member = getTableConfig(boostPeriods).indexes.find((i) => i.config.name === 'boost_periods_member');
+    expect(member?.config.unique).toBe(true);
+    expect(member?.config.columns.map((c) => ('name' in c ? c.name : undefined))).toEqual(['guild_id', 'user_id', 'started_at']);
+    expect(member?.config.where).toBeUndefined();
+  });
+
   it('requires a start and leaves the end open', () => {
     const byName = new Map(columns(boostPeriods).map((c) => [c.name, c]));
     expect(byName.get('started_at')?.notNull).toBe(true);

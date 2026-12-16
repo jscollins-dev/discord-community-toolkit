@@ -1,7 +1,7 @@
 import { DRY_RUN_MARKER, planEffects, readPortOf, type Effect, type ExecutionMode, type MemberLeft, type MemberUpdated } from '@dctk/core';
 import { createMemoryStore, type MemoryStore } from '@dctk/core/testing';
 import { describe, expect, it } from 'vitest';
-import { boostThanksText, createBoostRecognition, handleBoostEvent, reconcileBoostPeriods, RECENT_BOOST_MS, type BoostLookup, type RecognitionConfig } from './index.js';
+import { boostThanksText, createBoostRecognition, handleBoostEvent, reconcileBoostPeriod, RECENT_BOOST_MS, type BoostLookup, type RecognitionConfig } from './index.js';
 
 const guildId = '100000000000000001';
 const modLog = '100000000000000002';
@@ -37,8 +37,8 @@ const left = leftAt();
 // ---------------------------------------------------------------------------------------------------------------
 // A stand-in for the executor: plans with the core planner (origin 'automated', as the app runs recognition), skips
 // an effect whose dependency did not apply, writes boost periods through the memory store, and claims messages
-// before "sending" them, so a replayed key never sends twice. As in the real executor, a replayed end satisfies its
-// dependents and a replayed start does not, so only the run that opens a period may thank.
+// before "sending" them, so a replayed key never sends twice. As in the real executor, a replayed end or reopen
+// satisfies its dependents and a replayed start does not, so only the run that opens a period may thank.
 
 interface World {
   readonly store: MemoryStore;
@@ -59,12 +59,16 @@ async function execute(w: World, effects: readonly Effect[], mode: ExecutionMode
   for (const effect of plan.run) {
     if (effect.dependsOn !== undefined && !applied.has(effect.dependsOn)) continue;
     let ok = false;
-    if (effect.kind === 'startBoostPeriod' || effect.kind === 'endBoostPeriod') {
+    if (effect.kind === 'startBoostPeriod' || effect.kind === 'endBoostPeriod' || effect.kind === 'reopenBoostPeriod') {
       const result =
-        effect.kind === 'startBoostPeriod' ? await w.store.startBoostPeriod(effect.idempotencyKey, effect) : await w.store.endBoostPeriod(effect.idempotencyKey, effect);
+        effect.kind === 'startBoostPeriod'
+          ? await w.store.startBoostPeriod(effect.idempotencyKey, effect)
+          : effect.kind === 'endBoostPeriod'
+            ? await w.store.endBoostPeriod(effect.idempotencyKey, effect)
+            : await w.store.reopenBoostPeriod(effect.idempotencyKey, effect);
       ok = result
         ? result.result === 'written'
-        : effect.kind === 'endBoostPeriod' && (await w.store.recordResult(effect.idempotencyKey))?.result === 'written';
+        : effect.kind !== 'startBoostPeriod' && (await w.store.recordResult(effect.idempotencyKey))?.result === 'written';
     } else if (effect.kind === 'sendChannelMessage' || effect.kind === 'sendModLog') {
       const claim = await w.store.claimEffect(effect.idempotencyKey, effect.kind);
       if (claim.claimed) {
@@ -231,42 +235,64 @@ describe('when off', () => {
   });
 });
 
-describe('stale and replayed events', () => {
-  it('start A, end A, start B, then a replay of A (start, null or leave) leaves B open, and later B updates still work', async () => {
+describe('converging on Discord\'s state', () => {
+  it('a stale end that closed the current boost is undone by its next update: reopened, not thanked again', async () => {
     const w = world(minutes(1));
-    const startA = updated(t0, minutes(1));
-    const endA = updated(null, minutes(60));
-    const leaveA = leftAt(minutes(60));
+    await run(w, updated(t0));
+    w.now = minutes(60);
+    await run(w, updated(null));
     const b = minutes(200);
-    const startB = updated(b, minutes(201));
-    await run(w, startA);
-    await run(w, endA);
-    await run(w, startB);
+    w.now = minutes(201);
+    await run(w, updated(b));
     expect(w.sent).toHaveLength(2);
 
-    // Replays of the earlier events, each with the receipt time of its first delivery.
-    w.now = minutes(300);
-    for (const replay of [startA, endA, leaveA]) {
-      expect(await handle(w, replay)).toEqual([]);
-      await run(w, replay);
+    // A's end and A's leave arrive again (a replay the guard did not catch): each closes B, as the truth of its moment.
+    for (const [i, stale] of [updated(null), left].entries()) {
+      w.now = minutes(300 + i);
+      await run(w, stale);
+      expect(periods(w).at(-1)).toEqual({ startedAt: b.toISOString(), endedAt: minutes(300 + i).toISOString() });
+
+      // B's next update (a role change, say) still says B: the period is reopened, keyed by the end it undoes.
+      w.now = minutes(310 + i);
+      const effects = await handle(w, updated(b));
+      expect(effects).toEqual([
+        expect.objectContaining({ kind: 'reopenBoostPeriod', idempotencyKey: `recognition:boost:${guildId}:${userId}:${b.getTime()}:reopen:${minutes(300 + i).getTime()}` }),
+      ]);
+      await execute(w, effects);
+      expect(periods(w)).toEqual([
+        { startedAt: t0.toISOString(), endedAt: minutes(60).toISOString() },
+        { startedAt: b.toISOString(), endedAt: null },
+      ]);
     }
-    expect(periods(w)).toEqual([
-      { startedAt: t0.toISOString(), endedAt: minutes(60).toISOString() },
-      { startedAt: b.toISOString(), endedAt: null },
-    ]);
     expect(w.sent).toHaveLength(2);
 
-    // B's own later updates: the same boost changes nothing; its end closes it.
-    expect(await handle(w, updated(b))).toEqual([]);
+    // B's real end later closes it again.
     w.now = minutes(400);
     await run(w, updated(null));
     expect(periods(w).at(-1)).toEqual({ startedAt: b.toISOString(), endedAt: minutes(400).toISOString() });
   });
 
-  it('ignores a start older than the open period', async () => {
+  it('a replayed start of an earlier boost changes nothing', async () => {
     const w = world(minutes(201));
     await run(w, updated(minutes(200)));
     expect(await handle(w, updated(t0))).toEqual([]);
+  });
+
+  it('closes an older open period at the new start and reopens the new one if a stale end had closed it', async () => {
+    const w = world(minutes(1));
+    // B (started at 200) was opened, closed by a stale end, and A (an earlier boost) is somehow open again.
+    await w.store.startBoostPeriod('b', { guildId, userId, startedAt: minutes(200) });
+    await w.store.endBoostPeriod('b-end', { guildId, userId, startedAt: minutes(200), endedAt: minutes(250) });
+    await w.store.startBoostPeriod('a', { guildId, userId, startedAt: t0 });
+    w.now = minutes(260);
+    const effects = await handle(w, updated(minutes(200)));
+    expect(effects.map((e) => e.kind)).toEqual(['endBoostPeriod', 'reopenBoostPeriod']);
+    await execute(w, effects);
+    expect(periods(w)).toEqual([
+      { startedAt: minutes(200).toISOString(), endedAt: null },
+      { startedAt: t0.toISOString(), endedAt: minutes(200).toISOString() },
+    ]);
+    expect(w.sent).toEqual([]);
   });
 });
 
@@ -318,12 +344,24 @@ describe('reconciling open periods after a fresh Gateway session', () => {
         .boostPeriods()
         .map((p) => [`${p.userId}:${p.startedAt.toISOString()}`, p.endedAt?.toISOString() ?? null] as const),
     );
+  const reconcile = (w: World, lookup: BoostLookup, mode: ExecutionMode = NORMAL, cfg: RecognitionConfig = config) => {
+    const batches: Effect[][] = [];
+    const recognition = createBoostRecognition({
+      ...ctx(w, cfg),
+      lookup,
+      run: async (effects) => {
+        batches.push([...effects]);
+        await execute(w, effects, mode);
+      },
+    });
+    return { recognition, batches };
+  };
 
   it('closes departed and lapsed boosters at the check time and opens a newer boost silently', async () => {
     const { w, lookup, restartedAt } = await seeded();
-    const effects = await reconcileBoostPeriods(guildId, { ...ctx(w), lookup });
-    expect(effects.map((e) => e.kind)).not.toContain('sendChannelMessage');
-    await execute(w, effects);
+    const { recognition, batches } = reconcile(w, lookup);
+    await recognition.onSessionStarted();
+    expect(batches.flat().map((e) => e.kind)).not.toContain('sendChannelMessage');
     expect(byUser(w)).toEqual({
       [`${userId}:${t0.toISOString()}`]: null,
       [`${others.gone}:${t0.toISOString()}`]: minutes(1_000).toISOString(),
@@ -337,18 +375,23 @@ describe('reconciling open periods after a fresh Gateway session', () => {
 
   it('never thanks, even a boost that started moments ago', async () => {
     const { w } = await seeded();
-    const effects = await reconcileBoostPeriods(guildId, { ...ctx(w), lookup: async () => ({ inGuild: true, premiumSince: minutes(999) }) });
-    expect(effects.map((e) => e.kind)).toEqual(Array(5).fill(['endBoostPeriod', 'startBoostPeriod']).flat());
+    const { recognition, batches } = reconcile(w, async () => ({ inGuild: true, premiumSince: minutes(999) }));
+    await recognition.onSessionStarted();
+    expect(batches).toEqual(Array(5).fill([expect.objectContaining({ kind: 'endBoostPeriod' }), expect.objectContaining({ kind: 'startBoostPeriod' })]));
+    expect(w.sent).toEqual([]);
+    expect(await reconcileBoostPeriod(guildId, userId, { inGuild: true, premiumSince: minutes(1_000) }, ctx(w))).not.toContainEqual(
+      expect.objectContaining({ kind: 'sendChannelMessage' }),
+    );
   });
 
   it('is skipped by pause-automation and full-stop, and keeps its records live in dry-run', async () => {
     for (const killSwitch of ['pause-automation', 'full-stop'] as const) {
       const { w, lookup } = await seeded();
-      await execute(w, await reconcileBoostPeriods(guildId, { ...ctx(w), lookup }), { killSwitch, dryRun: false });
+      await reconcile(w, lookup, { killSwitch, dryRun: false }).recognition.onSessionStarted();
       expect(w.store.boostPeriods().filter((p) => p.endedAt !== null)).toEqual([]);
     }
     const { w, lookup } = await seeded();
-    await execute(w, await reconcileBoostPeriods(guildId, { ...ctx(w), lookup }), { killSwitch: 'normal', dryRun: true });
+    await reconcile(w, lookup, { killSwitch: 'normal', dryRun: true }).recognition.onSessionStarted();
     expect(w.store.boostPeriods().filter((p) => p.endedAt !== null)).toHaveLength(3);
     expect(w.sent).toEqual([]);
   });
@@ -356,36 +399,81 @@ describe('reconciling open periods after a fresh Gateway session', () => {
   it('does nothing while recognition is disabled', async () => {
     const { w, lookup } = await seeded();
     const off: RecognitionConfig = { ...config, modules: { recognition: { enabled: false, boosts: {} } } };
-    expect(await reconcileBoostPeriods(guildId, { ...ctx(w, off), lookup })).toEqual([]);
+    const { recognition, batches } = reconcile(w, lookup, NORMAL, off);
+    await recognition.onSessionStarted();
+    expect(batches).toEqual([]);
+    expect(await reconcileBoostPeriod(guildId, userId, { inGuild: false }, ctx(w, off))).toEqual([]);
   });
 });
 
-describe('createBoostRecognition', () => {
-  it('runs the reconciliation and later events one at a time, in the order received', async () => {
+describe('reconciliation and live events in one queue', () => {
+  /** A boost A open since t0; the REST lookup for it is held until released, with the given answer. */
+  async function racing(answer: Awaited<ReturnType<BoostLookup>>) {
     const w = world(minutes(1));
     await w.store.startBoostPeriod('seed', { guildId, userId, startedAt: t0 });
     w.now = minutes(100);
     let release: (() => void) | undefined;
-    const slowLookup: BoostLookup = () => new Promise((resolve) => (release = () => resolve({ inGuild: true, premiumSince: null })));
-    const order: string[][] = [];
-    const recognition = createBoostRecognition({
-      ...ctx(w),
-      lookup: slowLookup,
-      run: async (effects) => {
-        order.push(effects.map((e) => e.kind));
-        await execute(w, effects);
-      },
-    });
+    const lookup: BoostLookup = () => new Promise((resolve) => (release = () => resolve(answer)));
+    const recognition = createBoostRecognition({ ...ctx(w), lookup, run: async (effects) => void (await execute(w, effects)) });
     const reconciled = recognition.onSessionStarted();
-    // A new boost arrives while the lookup is still out: it is planned after the reconciliation closed the old one.
-    const boosted = recognition.onMemberUpdated({ ...updated(minutes(99)), receivedAt: minutes(100) } as MemberUpdated);
     while (!release) await new Promise((resolve) => setTimeout(resolve, 0));
+    return { w, recognition, reconciled, release };
+  }
+
+  it('a REST "not boosting" read before a new boost B arrived does not end anything at the check time', async () => {
+    const { w, recognition, reconciled, release } = await racing({ inGuild: true, premiumSince: null });
+    // B starts while the lookup is out; its update is received after the lookup started.
+    const b = minutes(99);
+    const boosted = recognition.onMemberUpdated({ ...updated(b), receivedAt: minutes(100) } as MemberUpdated);
     release();
     await Promise.all([reconciled, boosted]);
-    expect(order).toEqual([['endBoostPeriod'], ['startBoostPeriod', 'sendChannelMessage']]);
+    // A closed at B's start by the live update; B open and thanked. The older REST result is skipped: no overlap.
     expect(periods(w)).toEqual([
-      { startedAt: t0.toISOString(), endedAt: minutes(100).toISOString() },
-      { startedAt: minutes(99).toISOString(), endedAt: null },
+      { startedAt: t0.toISOString(), endedAt: b.toISOString() },
+      { startedAt: b.toISOString(), endedAt: null },
     ]);
+    expect(w.sent).toHaveLength(1);
+  });
+
+  it('a REST read that already shows B does not swallow the live thank-you for B', async () => {
+    const b = minutes(99);
+    const { w, recognition, reconciled, release } = await racing({ inGuild: true, premiumSince: b });
+    const boosted = recognition.onMemberUpdated({ ...updated(b), receivedAt: minutes(100) } as MemberUpdated);
+    release();
+    await Promise.all([reconciled, boosted]);
+    expect(periods(w)).toEqual([
+      { startedAt: t0.toISOString(), endedAt: b.toISOString() },
+      { startedAt: b.toISOString(), endedAt: null },
+    ]);
+    expect(w.sent).toEqual([{ channelId: recognitionChannel, text: boostThanksText(userId) }]);
+  });
+
+  it('applies a REST result when no event about the member arrived after its lookup started', async () => {
+    const { w, recognition, reconciled, release } = await racing({ inGuild: true, premiumSince: null });
+    // An event about someone else does not hold it back.
+    const other = recognition.onMemberUpdated({ ...updated(null), userId: '100000000000000999', receivedAt: minutes(100) } as MemberUpdated);
+    release();
+    await Promise.all([reconciled, other]);
+    expect(periods(w)).toEqual([{ startedAt: t0.toISOString(), endedAt: minutes(100).toISOString() }]);
+  });
+});
+
+describe('Gateway replays', () => {
+  const at = (sequence: number, sessionId = 'session-a') => ({ gateway: { sessionId, sequence } });
+
+  it('drops a dispatch not newer than the last one processed in its session, and keeps sessions apart', async () => {
+    const w = world(minutes(1));
+    const recognition = createBoostRecognition({ ...ctx(w), lookup: async () => undefined, run: async (effects) => void (await execute(w, effects)) });
+    const b = minutes(200);
+    await recognition.onMemberUpdated({ ...updated(t0), receivedAt: minutes(1), ...at(10) } as MemberUpdated);
+    await recognition.onMemberUpdated({ ...updated(null), receivedAt: minutes(60), ...at(11) } as MemberUpdated);
+    await recognition.onMemberUpdated({ ...updated(b), receivedAt: minutes(201), ...at(12) } as MemberUpdated);
+    // Replays of A's end and leave, with their original sequence numbers.
+    await recognition.onMemberUpdated({ ...updated(null), receivedAt: minutes(300), ...at(11) } as MemberUpdated);
+    await recognition.onMemberLeft({ ...left, receivedAt: minutes(300), ...at(12) } as MemberLeft);
+    expect(periods(w).at(-1)).toEqual({ startedAt: b.toISOString(), endedAt: null });
+    // A new session numbers from 1 again.
+    await recognition.onMemberUpdated({ ...updated(null), receivedAt: minutes(400), ...at(1, 'session-b') } as MemberUpdated);
+    expect(periods(w).at(-1)).toEqual({ startedAt: b.toISOString(), endedAt: minutes(400).toISOString() });
   });
 });

@@ -957,6 +957,30 @@ describe('boost recognition effects', () => {
     expect(store.boostPeriods()[0]?.endedAt).toEqual(new Date('2026-12-02T00:00:00.000Z'));
   });
 
+  it('reopens a closed period only from the end it names, with no other period open, and never twice for one key', async () => {
+    const { executor, store, calls } = setup();
+    await executor.execute([start], 'automated');
+    const endedAt = new Date('2026-12-02T00:00:00.000Z');
+    await store.endBoostPeriod('stale-end', { guildId: G, userId: TARGET, startedAt, endedAt });
+    const reopen = (end: Date): Effect => ({
+      kind: 'reopenBoostPeriod',
+      idempotencyKey: `${key}:reopen:${end.getTime()}`,
+      reason: 'Server boost still running',
+      guildId: G,
+      userId: TARGET,
+      startedAt,
+      endedAt: end,
+    });
+    expect((await executor.execute([reopen(new Date(0))], 'automated')).outcomes[0]).toMatchObject({ status: 'refused', detail: { result: 'unchanged' } });
+    expect((await executor.execute([reopen(endedAt)], 'automated')).outcomes[0]?.status).toBe('applied');
+    expect(store.boostPeriods()).toEqual([{ guildId: G, userId: TARGET, startedAt, endedAt: null }]);
+    expect((await executor.execute([reopen(endedAt)], 'automated')).outcomes[0]?.status).toBe('duplicate');
+    // A period with this start exists, even closed, so it is never started (or thanked) again.
+    await store.endBoostPeriod('end-again', { guildId: G, userId: TARGET, startedAt, endedAt });
+    expect((await executor.execute([{ ...start, idempotencyKey: 'other-start' }], 'automated')).outcomes[0]?.status).toBe('refused');
+    expect(calls).toEqual([]);
+  });
+
   it('in dry-run records the boost and posts the marked line to the mod-log, nothing to the recognition channel', async () => {
     const { executor, store, calls } = setup({ mode: { dryRun: true } });
     await executor.execute([start, thanks], 'automated');

@@ -2,7 +2,7 @@ import { Permission, type DiscordPort, type Effect, type Store } from '@dctk/cor
 import { createMemoryStore } from '@dctk/core/testing';
 import { exampleConfig } from '@dctk/config/examples';
 import { EventEmitter } from 'node:events';
-import { GatewayDispatchEvents, GatewayIntentBits, PermissionFlagsBits, RESTJSONErrorCodes, type Client } from 'discord.js';
+import { Events, GatewayDispatchEvents, GatewayIntentBits, PermissionFlagsBits, RESTJSONErrorCodes, type Client } from 'discord.js';
 import { describe, expect, it } from 'vitest';
 import { createExecutor } from './executor.js';
 import { intentsFor } from './gateway.js';
@@ -64,41 +64,52 @@ describe('member update and leave events', () => {
     });
   });
 
-  it('stamps receipt time when the dispatch arrives, and reports a fresh session on READY but not on RESUMED', async () => {
-    const ws = new EventEmitter();
-    const client = Object.assign(new EventEmitter(), { ws }) as unknown as Client;
+  it('stamps receipt time and the Gateway position when the dispatch arrives, and reports a fresh session on READY but not on RESUMED', async () => {
+    const client = new EventEmitter() as unknown as Client;
     const seen: string[] = [];
     const before = Date.now();
+    const position = (e: { gateway?: { sessionId: string; sequence: number } }) => (e.gateway ? `${e.gateway.sessionId}#${e.gateway.sequence}` : 'none');
     const detach = attachGatewayEvents(client, exampleConfig, {
-      onMemberUpdated: (e) => void seen.push(`update ${e.receivedAt.getTime() >= before}`),
-      onMemberLeft: (e) => void seen.push(`left ${e.receivedAt.getTime() >= before}`),
+      onMemberUpdated: (e) => void seen.push(`update ${e.receivedAt.getTime() >= before} ${position(e)}`),
+      onMemberLeft: (e) => void seen.push(`left ${e.receivedAt.getTime() >= before} ${position(e)}`),
       onSessionStarted: () => void seen.push('session'),
     });
     const guild = exampleConfig.guildId;
-    ws.emit(GatewayDispatchEvents.GuildMemberUpdate, { guild_id: guild, user: { id: u }, premium_since: null });
-    ws.emit(GatewayDispatchEvents.GuildMemberUpdate, { guild_id: '999', user: { id: u }, premium_since: null });
-    ws.emit(GatewayDispatchEvents.GuildMemberRemove, { guild_id: guild, user: { id: u } });
-    ws.emit(GatewayDispatchEvents.Resumed, {});
-    ws.emit(GatewayDispatchEvents.Ready, {});
+    const raw = (t: string, s: number | null, d: unknown) => client.emit(Events.Raw, { op: 0, t, s, d }, 0);
+    // Before READY the session is not known, so no position is attached.
+    raw(GatewayDispatchEvents.GuildMemberUpdate, 1, { guild_id: guild, user: { id: u }, premium_since: null });
+    raw(GatewayDispatchEvents.Ready, 2, { session_id: 'session-a' });
+    raw(GatewayDispatchEvents.GuildMemberUpdate, 3, { guild_id: guild, user: { id: u }, premium_since: null });
+    raw(GatewayDispatchEvents.GuildMemberUpdate, 4, { guild_id: '999', user: { id: u }, premium_since: null });
+    raw(GatewayDispatchEvents.GuildMemberRemove, 5, { guild_id: guild, user: { id: u } });
+    raw(GatewayDispatchEvents.Resumed, 6, {});
+    raw(GatewayDispatchEvents.GuildMemberRemove, 7, { guild_id: guild, user: { id: u } });
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(seen).toEqual(['update true', 'left true', 'session']);
+    expect(seen).toEqual(['update true none', 'session', 'update true session-a#3', 'left true session-a#5', 'left true session-a#7']);
     detach();
-    expect(ws.listenerCount(GatewayDispatchEvents.Ready)).toBe(0);
+    expect(client.listenerCount(Events.Raw)).toBe(0);
   });
 
   it('reads a member boost state over REST: in the guild, gone, or unknown', async () => {
     const reply = (fn: () => unknown) => ({ rest: { get: async () => fn() } }) as unknown as Client;
-    expect(await fetchMemberBoostState(reply(() => ({ premium_since: '2026-12-01T12:00:00.000Z' })), g, u)).toEqual({
+    const member = (fields: object) => () => ({ user: { id: u }, roles: [], joined_at: '2026-01-01T00:00:00.000Z', deaf: false, mute: false, flags: 0, ...fields });
+    expect(await fetchMemberBoostState(reply(member({ premium_since: '2026-12-01T12:00:00.000Z' })), g, u)).toEqual({
       inGuild: true,
       premiumSince: new Date('2026-12-01T12:00:00.000Z'),
     });
-    expect(await fetchMemberBoostState(reply(() => ({ premium_since: null })), g, u)).toEqual({ inGuild: true, premiumSince: null });
+    expect(await fetchMemberBoostState(reply(member({ premium_since: null })), g, u)).toEqual({ inGuild: true, premiumSince: null });
+    // Discord leaves premium_since out of a member who is not boosting.
+    expect(await fetchMemberBoostState(reply(member({})), g, u)).toEqual({ inGuild: true, premiumSince: null });
     const fail = (code: number) => () => {
       throw Object.assign(new Error('rest'), { code });
     };
     expect(await fetchMemberBoostState(reply(fail(RESTJSONErrorCodes.UnknownMember)), g, u)).toEqual({ inGuild: false });
+    // A failed request, a reply that is not a member, or an unreadable timestamp changes nothing.
     expect(await fetchMemberBoostState(reply(fail(50013)), g, u)).toBeUndefined();
     expect(await fetchMemberBoostState(reply(() => ({})), g, u)).toBeUndefined();
+    expect(await fetchMemberBoostState(reply(() => null), g, u)).toBeUndefined();
+    expect(await fetchMemberBoostState(reply(member({ premium_since: 'not a date' })), g, u)).toBeUndefined();
+    expect(await fetchMemberBoostState(reply(member({ premium_since: 12 })), g, u)).toBeUndefined();
   });
 });
 
