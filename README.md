@@ -18,7 +18,8 @@ built yet; see the roadmap below.
   for that member, so a stale event is undone by the next update (a wrongly closed boost is reopened, never thanked
   twice), and Gateway replays are dropped by session and sequence. After a fresh Gateway session (not a resume) it
   checks each open boost over the REST API to close what ended while the bot was away; that check only closes
-  periods, and yields to any newer READY or member event. Opening a boost caps an earlier period that was seen to end
+  periods, and yields to any newer READY or member event. A boost it closes because the member now boosts since a
+  later start is marked superseded and is never reopened, so a delayed update cannot bring it back. Opening a boost caps an earlier period that was seen to end
   late at the new boost's start, so periods never overlap. Needs the privileged Server Members intent; no Message
   Content.
 
