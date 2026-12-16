@@ -14,9 +14,11 @@ built yet; see the roadmap below.
 - A member reports queue.
 - A kill switch that pauses automation or stops all actions, without a redeploy.
 - Recognition (off by default): a thank-you for new server boosters in a channel you pick, and a record of who
-  boosts and since when. After a fresh Gateway session (not a resume) it checks each open boost over the REST API,
-  silently, to close what ended while the bot was away. Needs the privileged Server Members intent; no Message
-  Content.
+  boosts and since when. The stored periods converge on Discord's `premium_since`: each member update is the truth
+  for that member, so a stale event is undone by the next update (a wrongly closed boost is reopened, never thanked
+  twice), and Gateway replays are dropped by session and sequence. After a fresh Gateway session (not a resume) it
+  checks each open boost over the REST API, silently, to close what ended while the bot was away. Needs the
+  privileged Server Members intent; no Message Content.
 
 Later: account linking, role sync, applications, playtest sessions, bug reports and achievements.
 
