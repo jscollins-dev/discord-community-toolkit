@@ -14,6 +14,7 @@ your own privacy policy; this file describes what the toolkit stores so you can 
 | Member reports: reporter ID, reported user ID, message link, reporter's own words, queue status, who claimed it, the resolution reason | Moderator queue, report cooldowns and duplicate collapse | Until resolved, then as cases above |
 | Report intake decisions: guild, report (interaction) ID, the result (created, folded, cooldown, muted), time | Stops one report being filed twice | As reports above |
 | Report intake mutes: guild, user ID, the moderator's reason, who set it, when | Stops report abuse | While the mute applies |
+| Boost periods (recognition, when enabled): guild, user ID, when a server boost started (Discord's premium_since) and ended | Thanking new boosters once, and recognizing boosters later | While the member is in the server; delete on a valid deletion request |
 
 ## Not stored
 
@@ -27,4 +28,4 @@ Log what the bot did (effect kind, IDs, outcome), not what members said. Scrub t
 
 ## Deletion requests
 
-Cases and reports are keyed by Discord user ID, so a deletion request can be found and handled by ID.
+Cases, reports and boost periods are keyed by Discord user ID, so a deletion request can be found and handled by ID.

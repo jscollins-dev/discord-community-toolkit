@@ -1,6 +1,6 @@
 import { getTableConfig, type PgTable } from 'drizzle-orm/pg-core';
 import { describe, expect, it } from 'vitest';
-import { appliedEffects, reportIntakes, caseNotes, caseTypeOf, killSwitch, killSwitchStateOf, modCases, reportIntakeMutes, reports, schemaEnums } from './schema.js';
+import { appliedEffects, boostPeriods, reportIntakes, caseNotes, caseTypeOf, killSwitch, killSwitchStateOf, modCases, reportIntakeMutes, reports, schemaEnums } from './schema.js';
 
 const columns = (table: PgTable) => getTableConfig(table).columns;
 
@@ -29,9 +29,25 @@ describe('mod_cases', () => {
   });
 });
 
+describe('boost_periods', () => {
+  it('allows one open period per member, and any number of ended ones', () => {
+    const open = getTableConfig(boostPeriods).indexes.find((i) => i.config.name === 'boost_periods_open');
+    expect(open?.config.unique).toBe(true);
+    expect(open?.config.columns.map((c) => ('name' in c ? c.name : undefined))).toEqual(['guild_id', 'user_id']);
+    expect(open?.config.where).toBeDefined();
+  });
+
+  it('requires a start and leaves the end open', () => {
+    const byName = new Map(columns(boostPeriods).map((c) => [c.name, c]));
+    expect(byName.get('started_at')?.notNull).toBe(true);
+    expect(byName.get('ended_at')?.notNull).toBe(false);
+    expect(getTableConfig(boostPeriods).checks.map((c) => c.name)).toEqual(['boost_periods_ends_after_start']);
+  });
+});
+
 describe('every table', () => {
   it('has no column for message content', () => {
-    for (const table of [modCases, caseNotes, reports, reportIntakeMutes]) {
+    for (const table of [modCases, caseNotes, reports, reportIntakeMutes, boostPeriods]) {
       expect(columns(table).some((c) => c.name.includes('content'))).toBe(false);
     }
   });

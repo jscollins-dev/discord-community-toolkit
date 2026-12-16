@@ -13,6 +13,8 @@ built yet; see the roadmap below.
 - Moderation actions with required reasons, numbered cases and a mod-log.
 - A member reports queue.
 - A kill switch that pauses automation or stops all actions, without a redeploy.
+- Recognition (off by default): a thank-you for new server boosters in a channel you pick, and a record of who
+  boosts and since when. Needs the privileged Server Members intent; no Message Content.
 
 Later: account linking, role sync, applications, playtest sessions, bug reports and achievements.
 
@@ -55,6 +57,7 @@ Because handlers are pure, every feature is tested with fixtures: no Discord, no
 | `@dctk/automod` | Metadata automod rules (join burst, rapid posting, mass mention): staff alerts, never punitive | core |
 | `@dctk/moderation` | Moderation slash commands, cases and notes, kill switch | core |
 | `@dctk/reports` | `/report` intake and the staff report queue | core |
+| `@dctk/recognition` | Booster thank-yous in a members' channel, and a record of who boosts and since when | core |
 | `apps/example-bot` | Shows how an app composes the packages | everything |
 
 The "may depend on" column is enforced in CI for every package with dependency-cruiser (`pnpm boundaries`,

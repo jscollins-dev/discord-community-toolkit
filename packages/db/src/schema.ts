@@ -200,7 +200,7 @@ export const reportIntakeMutes = pgTable(
  * What a record write decided, as stored in applied_effects.result: core's RecordResult (db may not import core).
  * Small facts only, never message text: { result: 'written', caseNumber? }, an intake decision ('created',
  * 'folded' with `into`, 'cooldown', 'muted'), or a transition or kill-switch result ('applied' with caseNumber?, or
- * 'conflict' with `status` or `current`).
+ * 'conflict' with `status` or `current`), or a boost period's 'written' or 'unchanged'.
  */
 export type StoredRecordResult = { readonly result: string } & Readonly<Record<string, string | number | null>>;
 
@@ -247,5 +247,28 @@ export function killSwitchStateOf(stored: string): (typeof KILL_SWITCH_STATES)[n
   if (stored === 'off') return 'normal';
   return (KILL_SWITCH_STATES as readonly string[]).includes(stored) ? (stored as (typeof KILL_SWITCH_STATES)[number]) : 'full-stop';
 }
+
+/**
+ * Server boosts, one row per boost: who, from when (Discord's premium_since) and until when (null while it lasts).
+ * Kept for recognition (achievements later). No message content. At most one open period per member, enforced by
+ * the partial unique index; Store.startBoostPeriod inserts with ON CONFLICT DO NOTHING on it.
+ */
+export const boostPeriods = pgTable(
+  'boost_periods',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    guildId: text('guild_id').notNull(),
+    userId: text('user_id').notNull(),
+    startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
+    endedAt: timestamp('ended_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('boost_periods_open').on(t.guildId, t.userId).where(sql`${t.endedAt} is null`),
+    index('boost_periods_member').on(t.guildId, t.userId, t.startedAt),
+    check('boost_periods_ends_after_start', sql`${t.endedAt} is null or ${t.endedAt} >= ${t.startedAt}`),
+  ],
+);
 
 export const schemaEnums = { CASE_TYPES, CASE_STATUSES, REPORT_STATUSES, KILL_SWITCH_STATES, CLAIM_OUTCOMES, INTAKE_RESULTS } as const;

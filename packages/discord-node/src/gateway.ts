@@ -3,7 +3,7 @@ import { Client, GatewayIntentBits, Status } from 'discord.js';
 
 /**
  * Only the intents the enabled features need. Message Content is privileged and requested only when
- * automod is on and the config opts in.
+ * automod is on and the config opts in. Server Members (privileged) is requested for automod and recognition.
  */
 export function intentsFor(config: ToolkitConfig): GatewayIntentBits[] {
   const intents = new Set<GatewayIntentBits>([GatewayIntentBits.Guilds]);
@@ -14,6 +14,8 @@ export function intentsFor(config: ToolkitConfig): GatewayIntentBits[] {
     if (config.modules.automod.messageContent) intents.add(GatewayIntentBits.MessageContent);
   }
   if (config.modules.moderation.enabled) intents.add(GatewayIntentBits.GuildModeration);
+  // Member updates (boost state) and leaves. Server Members is privileged: enable it for the bot first.
+  if (config.modules.recognition.enabled) intents.add(GatewayIntentBits.GuildMembers);
   return [...intents];
 }
 

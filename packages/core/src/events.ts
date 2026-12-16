@@ -29,6 +29,28 @@ export interface MemberJoined {
   readonly joinedAt: Date;
 }
 
+/**
+ * A member's server boost state, from a member update. Member updates carry no ID or timestamp of their own, and
+ * the bot keeps no member cache, so this is the boost state the update reports, not what changed: handlers compare
+ * it with what is stored.
+ */
+export interface MemberUpdated {
+  readonly kind: 'member.updated';
+  /** Names the boost state the update reports, so a replay of the same state gives the same ID. */
+  readonly eventId: string;
+  readonly guildId: Snowflake;
+  readonly userId: Snowflake;
+  /** When the member's current boost started, or null when they are not boosting. */
+  readonly premiumSince: Date | null;
+}
+
+/** A member left the guild, was kicked or was banned. */
+export interface MemberLeft {
+  readonly kind: 'member.left';
+  readonly eventId: string;
+  readonly guildId: Snowflake;
+  readonly userId: Snowflake;
+}
 
 /** Who ran a command or pressed a button. Role IDs come from the interaction, so no member cache is needed. */
 export interface ActorFacts {
@@ -91,4 +113,4 @@ export interface ComponentInvoked {
   readonly createdAt: Date;
 }
 
-export type CommunityEvent = MessageCreated | MemberJoined | CommandInvoked | ComponentInvoked;
+export type CommunityEvent = MessageCreated | MemberJoined | MemberUpdated | MemberLeft | CommandInvoked | ComponentInvoked;

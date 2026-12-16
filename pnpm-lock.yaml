@@ -212,6 +212,9 @@ importers:
       '@dctk/discord-node':
         specifier: workspace:*
         version: link:../../packages/discord-node
+      '@dctk/recognition':
+        specifier: workspace:*
+        version: link:../../packages/recognition
       '@dctk/reports':
         specifier: workspace:*
         version: link:../../packages/reports
@@ -252,6 +255,12 @@ importers:
         version: 14.28.1
 
   packages/moderation:
+    dependencies:
+      '@dctk/core':
+        specifier: workspace:*
+        version: link:../core
+
+  packages/recognition:
     dependencies:
       '@dctk/core':
         specifier: workspace:*

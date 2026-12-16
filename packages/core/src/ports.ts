@@ -2,6 +2,10 @@ import type { MessageButton } from './commands.js';
 import type { EffectKind } from './effects.js';
 import type { Snowflake } from './events.js';
 import type {
+  BoostPeriod,
+  BoostPeriodEnd,
+  BoostPeriodResult,
+  BoostPeriodStart,
   CaseRecord,
   CaseType,
   DmStatus,
@@ -182,6 +186,19 @@ export interface Store {
    * claimed before.
    */
   setKillSwitch(key: string, input: KillSwitchChange): Promise<KillSwitchResult | undefined>;
+
+  /** The member's boost period that has not ended, if any. There is at most one per member. */
+  openBoostPeriod(guildId: Snowflake, userId: Snowflake): Promise<BoostPeriod | undefined>;
+  /**
+   * Opens a boost period, only if the member has none open (checked in the same transaction; in SQL a partial
+   * unique index on the open period). undefined when the key was claimed before.
+   */
+  startBoostPeriod(key: string, input: BoostPeriodStart): Promise<BoostPeriodResult | undefined>;
+  /**
+   * Sets endedAt on the member's open period that started at input.startedAt; 'unchanged' when there is no such
+   * open period. undefined when the key was claimed before.
+   */
+  endBoostPeriod(key: string, input: BoostPeriodEnd): Promise<BoostPeriodResult | undefined>;
 }
 
 /** The kill switch in force: the stored state if a moderator ever set one, otherwise the configured starting state. */
@@ -201,6 +218,7 @@ const READ_METHODS = [
   'findOpenReport',
   'lastReportAt',
   'isReportIntakeMuted',
+  'openBoostPeriod',
 ] as const satisfies readonly (keyof Store)[];
 
 /**
@@ -219,5 +237,6 @@ export function readPortOf(store: Store): ReadPort {
     findOpenReport: store.findOpenReport.bind(store),
     lastReportAt: store.lastReportAt.bind(store),
     isReportIntakeMuted: store.isReportIntakeMuted.bind(store),
+    openBoostPeriod: store.openBoostPeriod.bind(store),
   });
 }

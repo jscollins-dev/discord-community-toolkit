@@ -1,7 +1,7 @@
 import type { EffectKind } from './effects.js';
 import type { Snowflake } from './events.js';
 import { readPortOf, type ClaimOutcome, type ReadPort, type Store } from './ports.js';
-import type { CaseRecord, KillSwitchState, NewCase, NewCaseNote, RecordResult, ReportIntakeResult, ReportRecord, TransitionResult } from './records.js';
+import type { BoostPeriod, CaseRecord, KillSwitchState, NewCase, NewCaseNote, RecordResult, ReportIntakeResult, ReportRecord, TransitionResult } from './records.js';
 
 export interface ClaimRecord {
   readonly kind: EffectKind | 'record';
@@ -18,6 +18,7 @@ export interface MemoryStore extends Store {
   notes(): readonly NewCaseNote[];
   reports(): readonly ReportRecord[];
   claims(): ReadonlyMap<string, ClaimRecord>;
+  boostPeriods(): readonly BoostPeriod[];
 }
 
 export interface MemoryStoreOptions {
@@ -42,6 +43,8 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
   /** (guildId, reportId) of every submission, whatever its result: the intake identity. */
   const intakes = new Set<string>();
   const killSwitch = new Map<Snowflake, KillSwitchState>();
+  const boosts: BoostPeriod[] = [];
+  const openBoostAt = (guildId: Snowflake, userId: Snowflake) => boosts.findIndex((b) => b.guildId === guildId && b.userId === userId && b.endedAt === null);
 
   const pair = (a: string, b: string) => `${a}\u0000${b}`;
   const reportAt = (guildId: Snowflake, reportId: string) => reports.findIndex((r) => r.guildId === guildId && r.reportId === reportId);
@@ -69,6 +72,7 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
     notes: () => copy(notes),
     reports: () => copy(reports),
     claims: () => new Map([...claimed].map(([key, claim]) => [key, copy(claim)])),
+    boostPeriods: () => copy(boosts),
 
     async claimEffect(key, kind) {
       const previous = claimed.get(key);
@@ -245,6 +249,29 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
       claimForRecord(key, { result: 'applied' });
       killSwitch.set(input.guildId, input.state);
       return { result: 'applied' };
+    },
+
+    async openBoostPeriod(guildId, userId) {
+      return copy(boosts[openBoostAt(guildId, userId)]);
+    },
+    async startBoostPeriod(key, input) {
+      if (claimed.has(key)) return undefined;
+      const row: BoostPeriod = copy({ guildId: input.guildId, userId: input.userId, startedAt: input.startedAt, endedAt: null });
+      const result = openBoostAt(input.guildId, input.userId) === -1 ? ({ result: 'written' } as const) : ({ result: 'unchanged' } as const);
+      claimForRecord(key, result);
+      if (result.result === 'written') boosts.push(row);
+      return result;
+    },
+    async endBoostPeriod(key, input) {
+      if (claimed.has(key)) return undefined;
+      const index = openBoostAt(input.guildId, input.userId);
+      const open = boosts[index];
+      const endedAt = copy(input.endedAt);
+      const matches = open !== undefined && open.startedAt.getTime() === input.startedAt.getTime();
+      const result = matches ? ({ result: 'written' } as const) : ({ result: 'unchanged' } as const);
+      claimForRecord(key, result);
+      if (open && matches) boosts[index] = { ...open, endedAt };
+      return result;
     },
   };
 }

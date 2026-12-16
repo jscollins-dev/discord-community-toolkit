@@ -5,6 +5,7 @@ import { GatewayIntentBits, PermissionFlagsBits } from 'discord.js';
 import { describe, expect, it } from 'vitest';
 import { createExecutor } from './executor.js';
 import { intentsFor } from './gateway.js';
+import { toMemberLeft, toMemberUpdated } from './gateway-events.js';
 import { startReadyz } from './readyz.js';
 
 describe('core permission bits', () => {
@@ -20,6 +21,39 @@ describe('intentsFor', () => {
     expect(intentsFor(exampleConfig)).not.toContain(GatewayIntentBits.MessageContent);
     const optedIn = { ...exampleConfig, modules: { ...exampleConfig.modules, automod: { ...exampleConfig.modules.automod, enabled: true, messageContent: true } } };
     expect(intentsFor(optedIn)).toContain(GatewayIntentBits.MessageContent);
+  });
+
+  it('asks for Server Members when recognition is on, and never for Message Content because of it', () => {
+    const base = { ...exampleConfig, modules: { ...exampleConfig.modules, automod: { ...exampleConfig.modules.automod, enabled: false } } };
+    expect(intentsFor(base)).not.toContain(GatewayIntentBits.GuildMembers);
+    const on = { ...base, modules: { ...base.modules, recognition: { enabled: true, boosts: { channelId: '100000000000000005' } } } };
+    expect(intentsFor(on)).toContain(GatewayIntentBits.GuildMembers);
+    expect(intentsFor(on)).not.toContain(GatewayIntentBits.MessageContent);
+  });
+});
+
+describe('member update and leave events', () => {
+  const g = '100000000000000001';
+  const u = '100000000000000200';
+
+  it('reads the boost state from a raw member update', () => {
+    expect(toMemberUpdated({ guild_id: g, user: { id: u }, premium_since: '2026-12-01T12:00:00.000+00:00' })).toEqual({
+      kind: 'member.updated',
+      eventId: `member.updated:${g}:${u}:${Date.parse('2026-12-01T12:00:00.000Z')}`,
+      guildId: g,
+      userId: u,
+      premiumSince: new Date('2026-12-01T12:00:00.000Z'),
+    });
+    expect(toMemberUpdated({ guild_id: g, user: { id: u }, premium_since: null })?.premiumSince).toBeNull();
+  });
+
+  it('skips an update that does not say whether the member boosts', () => {
+    expect(toMemberUpdated({ guild_id: g, user: { id: u } })).toBeUndefined();
+    expect(toMemberUpdated({ guild_id: g, user: { id: u }, premium_since: 'not a date' })).toBeUndefined();
+  });
+
+  it('builds member.left from a raw member remove', () => {
+    expect(toMemberLeft({ guild_id: g, user: { id: u } }, new Date(5))).toEqual({ kind: 'member.left', eventId: `member.left:${g}:${u}:5`, guildId: g, userId: u });
   });
 });
 

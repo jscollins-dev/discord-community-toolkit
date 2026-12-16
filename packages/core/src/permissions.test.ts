@@ -13,6 +13,11 @@ describe('permissionsFor', () => {
     expect(bits & Permission.ViewChannel).toBe(Permission.ViewChannel);
   });
 
+  it('adds nothing for recognition: View Channel and Send Messages are in the base set', () => {
+    expect(permissionsFor(['recognition'])).toBe(permissionsFor([]));
+    expect(permissionsFor(['recognition']) & (Permission.ViewChannel | Permission.SendMessages)).toBe(Permission.ViewChannel | Permission.SendMessages);
+  });
+
   it('adds ban and kick only for moderation', () => {
     expect(permissionsFor(['automod']) & Permission.BanMembers).toBe(0n);
     expect(permissionsFor(['moderation']) & Permission.BanMembers).toBe(Permission.BanMembers);

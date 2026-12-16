@@ -1,5 +1,5 @@
 import { effectClass, type Effect, type ModLogLine } from './effects.js';
-import type { DmStatus, KillSwitchResult, KillSwitchState, ReportIntakeResult, TransitionResult } from './records.js';
+import type { BoostPeriodResult, DmStatus, KillSwitchResult, KillSwitchState, ReportIntakeResult, TransitionResult } from './records.js';
 
 export { KILL_SWITCH_STATES, type KillSwitchState } from './records.js';
 
@@ -49,10 +49,11 @@ export const DRY_RUN_KEY_PREFIX = 'dry-run:';
  * 2. An effect whose dependsOn was skipped (other than by dry-run) is skipped. A notifyUser gates nothing.
  * 3. full-stop skips everything except a moderator's setKillSwitch to normal and the killswitch case that
  *    depends on it. pause-automation skips everything from automation, kill-switch changes included.
- * 4. Dry-run skips external effects and marks staff posts. A dependent gates on its dependency's execution key
+ * 4. Dry-run skips external effects (a channel message with a dryRunLog becomes that marked mod-log line instead) and
+ *    marks staff posts. A dependent gates on its dependency's execution key
  *    (the dry-run key when that was rewritten); a report queue post or edit downstream of a simulated record,
- *    directly or through a chain, is dropped. Notes, report intake and staff moves on reports stay
- *    live. Cases, escalations and intake mutes become a marked mod-log line, so no case or mute exists. A
+ *    directly or through a chain, is dropped. Notes, report intake, staff moves on reports and boost
+ *    periods stay live. Cases, escalations and intake mutes become a marked mod-log line, so no case or mute exists. A
  *    kill-switch change and its case are not rewritten.
  * 5. Duplicates are found on execution keys: a key already accepted in the batch, or isDone.
  */
@@ -187,6 +188,8 @@ function dryRunVersion(effect: Effect): Effect | undefined {
       return line(effect.case.guildId, effect.modLog);
     case 'escalateReport':
       return line(effect.guildId, effect.modLog);
+    case 'sendChannelMessage':
+      return effect.dryRunLog ? line(effect.guildId, effect.dryRunLog) : undefined;
     case 'muteReportIntake':
       // Without its own line (its note case reports it), a simulated mute shows nothing; the case's line does.
       return effect.modLog ? line(effect.guildId, effect.modLog) : undefined;
@@ -194,6 +197,8 @@ function dryRunVersion(effect: Effect): Effect | undefined {
     case 'submitReport':
     case 'transitionReport':
     case 'setKillSwitch':
+    case 'startBoostPeriod':
+    case 'endBoostPeriod':
       return effect;
     default:
       return effectClass(effect) === 'external' ? undefined : effect;
@@ -204,7 +209,10 @@ function dryRunVersion(effect: Effect): Effect | undefined {
 export type EffectStatus =
   /** Applied. Effects that depend on it may run. */
   | 'applied'
-  /** The store declined it (report cooldown, mute, fold, a staff move or kill-switch change that lost a race). Dependents skip. */
+  /**
+   * The store declined it (report cooldown, mute, fold, a staff move or kill-switch change that lost a race, a boost
+   * period already open or already closed). Dependents skip.
+   */
   | 'refused'
   | 'failed'
   /** Skipped by the planner, or by the executor because its dependency was not applied. */
@@ -217,6 +225,7 @@ export type OutcomeDetail =
   | ReportIntakeResult
   | TransitionResult
   | KillSwitchResult
+  | BoostPeriodResult
   /** An unlock with no open toolkit lock on the channel to undo. */
   | { readonly result: 'not-locked' };
 

@@ -1,6 +1,16 @@
 import type { MessageButton } from './commands.js';
 import type { Snowflake } from './events.js';
-import type { CaseFields, EscalationCase, KillSwitchState, ReportFields, ReportIntakePolicy, ReportStatus, ReportTransition } from './records.js';
+import type {
+  BoostPeriodEnd,
+  BoostPeriodStart,
+  CaseFields,
+  EscalationCase,
+  KillSwitchState,
+  ReportFields,
+  ReportIntakePolicy,
+  ReportStatus,
+  ReportTransition,
+} from './records.js';
 
 interface EffectBase {
   /** Same key = same action. The executor claims each key once and never applies it again. */
@@ -48,6 +58,11 @@ export type Effect =
   | E<'setChannelLock', { guildId: Snowflake; channelId: Snowflake; locked: boolean }>
   /** Best-effort DM. Put it before a kick or ban: after one, Discord no longer delivers it. */
   | E<'notifyUser', { guildId: Snowflake; userId: Snowflake; text: string }>
+  /**
+   * A message in a members' channel, such as a booster thank-you. Mentions in it never ping. External: skipped in
+   * dry-run, where dryRunLog (if given) is posted to the mod-log with the marker instead.
+   */
+  | E<'sendChannelMessage', { guildId: Snowflake; channelId: Snowflake; text: string; dryRunLog?: ModLogLine }>
   // staff posts
   | E<'sendModLog', { guildId: Snowflake; channelId: Snowflake; text: string }>
   | E<'postReportQueueItem', StaffPost & { guildId: Snowflake; reportId: string }>
@@ -59,6 +74,10 @@ export type Effect =
   | E<'submitReport', { report: ReportFields; policy: ReportIntakePolicy }>
   /** Claim, resolve or dismiss. The resolution reason is the effect's reason. */
   | E<'transitionReport', Omit<ReportTransition, 'reason'>>
+  /** Opens a member's boost period, unless one is already open. */
+  | E<'startBoostPeriod', BoostPeriodStart>
+  /** Closes the member's open boost period that started at `startedAt`, if it is still open. */
+  | E<'endBoostPeriod', BoostPeriodEnd>
   // records that become a "[DRY RUN]" mod-log line in dry-run
   | E<
       'recordCase',
@@ -86,10 +105,10 @@ export type EffectOf<K extends EffectKind> = Extract<Effect, { kind: K }>;
 
 /**
  * How the planner treats an effect:
- * external: member, channel and DM actions. Skipped in dry-run.
+ * external: member, channel and DM actions, and messages in members' channels. Skipped in dry-run.
  * staff-post: mod-log and report queue messages. Posted in dry-run, with a marker.
- * record: notes, report intake and staff moves stay live in dry-run; cases, escalations and intake mutes become a
- *   marked mod-log line instead.
+ * record: notes, report intake, staff moves and boost periods stay live in dry-run; cases, escalations and intake
+ *   mutes become a marked mod-log line instead.
  * control: kill-switch changes. See planEffects for when they pass.
  */
 export type EffectClass = 'external' | 'staff-post' | 'record' | 'control';
@@ -104,6 +123,7 @@ const CLASS: Readonly<Record<EffectKind, EffectClass>> = {
   setSlowmode: 'external',
   setChannelLock: 'external',
   notifyUser: 'external',
+  sendChannelMessage: 'external',
   sendModLog: 'staff-post',
   postReportQueueItem: 'staff-post',
   updateReportQueueItem: 'staff-post',
@@ -113,6 +133,8 @@ const CLASS: Readonly<Record<EffectKind, EffectClass>> = {
   recordCase: 'record',
   escalateReport: 'record',
   muteReportIntake: 'record',
+  startBoostPeriod: 'record',
+  endBoostPeriod: 'record',
   setKillSwitch: 'control',
 };
 

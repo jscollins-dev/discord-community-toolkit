@@ -2,6 +2,8 @@ export type {
   Snowflake,
   MessageCreated,
   MemberJoined,
+  MemberUpdated,
+  MemberLeft,
   ActorFacts,
   MemberFacts,
   CommandOptionValue,
@@ -46,6 +48,10 @@ export {
   type ReportIntakeResult,
   type ReportTransition,
   type TransitionResult,
+  type BoostPeriod,
+  type BoostPeriodStart,
+  type BoostPeriodEnd,
+  type BoostPeriodResult,
 } from './records.js';
 export {
   planEffects,
@@ -82,6 +88,7 @@ export type {
   Handler,
   HandlerContext,
   InteractionContext,
+  EventContext,
   HandlerReply,
   HandlerResult,
   CommandHandler,

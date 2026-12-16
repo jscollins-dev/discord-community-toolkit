@@ -1,6 +1,6 @@
 import type { ToolkitConfig } from '@dctk/config';
-import type { MemberJoined, MessageCreated } from '@dctk/core';
-import { Events, type Client, type GuildMember, type Message } from 'discord.js';
+import type { MemberJoined, MemberLeft, MemberUpdated, MessageCreated } from '@dctk/core';
+import { Events, GatewayDispatchEvents, type Client, type GuildMember, type Message } from 'discord.js';
 import { consoleErrorLogger, safeError, type ErrorLogger } from './log.js';
 
 /** The parts of a discord.js Message the adapter reads. Content is read only when the config opts in. */
@@ -63,15 +63,60 @@ export function toMemberJoined(member: JoinedMemberLike, receivedAt: Date = new 
   };
 }
 
+/** The fields of a raw GUILD_MEMBER_UPDATE payload the adapter reads. */
+export interface MemberUpdatePayload {
+  readonly guild_id: string;
+  readonly user: { readonly id: string };
+  /** ISO time the member's current boost started; null when not boosting. Absent: unknown. */
+  readonly premium_since?: string | null;
+}
+
+/** The fields of a raw GUILD_MEMBER_REMOVE payload the adapter reads. */
+export interface MemberRemovePayload {
+  readonly guild_id: string;
+  readonly user: { readonly id: string };
+}
+
+/**
+ * member.updated from a raw GUILD_MEMBER_UPDATE. Read from the dispatch, not discord.js's guildMemberUpdate event,
+ * which needs the member cached: the bot keeps no member cache. Undefined when the payload does not say whether the
+ * member boosts (premium_since absent or unreadable), so nothing is ended on a guess.
+ */
+export function toMemberUpdated(data: MemberUpdatePayload): MemberUpdated | undefined {
+  if (data.premium_since === undefined) return undefined;
+  const premiumSince = data.premium_since === null ? null : new Date(data.premium_since);
+  if (premiumSince !== null && Number.isNaN(premiumSince.getTime())) return undefined;
+  return {
+    kind: 'member.updated',
+    eventId: `member.updated:${data.guild_id}:${data.user.id}:${premiumSince === null ? 'none' : premiumSince.getTime()}`,
+    guildId: data.guild_id,
+    userId: data.user.id,
+    premiumSince,
+  };
+}
+
+/** member.left from a raw GUILD_MEMBER_REMOVE (sent whether or not the member was cached). */
+export function toMemberLeft(data: MemberRemovePayload, receivedAt: Date = new Date()): MemberLeft {
+  return {
+    kind: 'member.left',
+    eventId: `member.left:${data.guild_id}:${data.user.id}:${receivedAt.getTime()}`,
+    guildId: data.guild_id,
+    userId: data.user.id,
+  };
+}
+
 export interface GatewayEventHandlers {
   onMessageCreated?(event: MessageCreated): void | Promise<void>;
   onMemberJoined?(event: MemberJoined): void | Promise<void>;
+  /** Member updates (boost state) and leaves. Need the Server Members intent: intentsFor adds it for recognition. */
+  onMemberUpdated?(event: MemberUpdated): void | Promise<void>;
+  onMemberLeft?(event: MemberLeft): void | Promise<void>;
   /** Called when a handler throws, with sanitized facts only (see safeError). Defaults to the console. */
   onError?: ErrorLogger;
 }
 
 /**
- * Forwards the configured guild's joins and messages to the app as normalized events. Returns a function that
+ * Forwards the configured guild's joins, member updates, leaves and messages to the app as normalized events. Returns a function that
  * removes the listeners.
  */
 export function attachGatewayEvents(client: Client, config: ToolkitConfig, handlers: GatewayEventHandlers): () => void {
@@ -93,10 +138,25 @@ export function attachGatewayEvents(client: Client, config: ToolkitConfig, handl
     run(event.kind, () => handlers.onMemberJoined?.(event));
   };
 
+  const onUpdate = (data: MemberUpdatePayload) => {
+    if (data.guild_id !== config.guildId || !handlers.onMemberUpdated) return;
+    const event = toMemberUpdated(data);
+    if (event) run(event.kind, () => handlers.onMemberUpdated?.(event));
+  };
+  const onRemove = (data: MemberRemovePayload) => {
+    if (data.guild_id !== config.guildId || !handlers.onMemberLeft) return;
+    const event = toMemberLeft(data);
+    run(event.kind, () => handlers.onMemberLeft?.(event));
+  };
+
   client.on(Events.MessageCreate, onMessage);
   client.on(Events.GuildMemberAdd, onJoin);
+  client.ws.on(GatewayDispatchEvents.GuildMemberUpdate, onUpdate);
+  client.ws.on(GatewayDispatchEvents.GuildMemberRemove, onRemove);
   return () => {
     client.off(Events.MessageCreate, onMessage);
     client.off(Events.GuildMemberAdd, onJoin);
+    client.ws.off(GatewayDispatchEvents.GuildMemberUpdate, onUpdate);
+    client.ws.off(GatewayDispatchEvents.GuildMemberRemove, onRemove);
   };
 }

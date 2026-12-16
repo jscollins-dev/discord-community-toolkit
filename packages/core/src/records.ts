@@ -162,6 +162,31 @@ export interface KillSwitchChange {
 /** conflict: another change landed first; `current` is the state in force. */
 export type KillSwitchResult = { readonly result: 'applied' } | { readonly result: 'conflict'; readonly current: KillSwitchState };
 
+/** A member's server boost, from when it started to when it ended (null while it lasts). */
+export interface BoostPeriod {
+  readonly guildId: Snowflake;
+  readonly userId: Snowflake;
+  /** Discord's premium_since for this boost. */
+  readonly startedAt: Date;
+  readonly endedAt: Date | null;
+}
+
+export interface BoostPeriodStart {
+  readonly guildId: Snowflake;
+  readonly userId: Snowflake;
+  readonly startedAt: Date;
+}
+
+export interface BoostPeriodEnd extends BoostPeriodStart {
+  readonly endedAt: Date;
+}
+
+/**
+ * written: the period was opened or closed. unchanged: nothing to do (a period was already open when starting, or
+ * the period to close was not open), so effects that depend on it do not run.
+ */
+export type BoostPeriodResult = { readonly result: 'written' } | { readonly result: 'unchanged' };
+
 /**
  * What a record write decided, kept with its idempotency key in the same transaction, so a replay gets the original
  * answer: written (with the case number for a case), or the intake, transition or kill-switch result.
@@ -170,4 +195,5 @@ export type RecordResult =
   | { readonly result: 'written'; readonly caseNumber?: number }
   | ReportIntakeResult
   | TransitionResult
-  | KillSwitchResult;
+  | KillSwitchResult
+  | BoostPeriodResult;

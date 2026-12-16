@@ -249,7 +249,7 @@ function recordApplied(result: RecordResult): boolean {
 }
 
 function detailOf(result: RecordResult): EffectOutcome['detail'] {
-  if (result.result === 'written') return result.caseNumber === undefined ? undefined : { caseNumber: result.caseNumber };
+  if (result.result === 'written') return 'caseNumber' in result && result.caseNumber !== undefined ? { caseNumber: result.caseNumber } : undefined;
   return result;
 }
 
@@ -400,6 +400,16 @@ async function apply(effect: Effect, ctx: ApplyContext): Promise<EffectOutcome> 
       // Without its own line, a note case on the mute posts it.
       return effect.modLog ? postModLog(discord, effect, effect.modLog, effect.modLog.summary, {}) : { effect, status: 'applied' };
     }
+    case 'startBoostPeriod':
+    case 'endBoostPeriod': {
+      const result =
+        effect.kind === 'startBoostPeriod'
+          ? await store.startBoostPeriod(key, { guildId: effect.guildId, userId: effect.userId, startedAt: effect.startedAt })
+          : await store.endBoostPeriod(key, { guildId: effect.guildId, userId: effect.userId, startedAt: effect.startedAt, endedAt: effect.endedAt });
+      if (!result) return replayedRecord(effect, store);
+      // unchanged: already open (or no longer open), so a thank-you that depends on it is not posted.
+      return result.result === 'written' ? { effect, status: 'applied' } : { effect, status: 'refused', detail: result };
+    }
     case 'setKillSwitch': {
       const result = await store.setKillSwitch(key, {
         guildId: effect.guildId,
@@ -451,6 +461,7 @@ async function applyClaimed(effect: Effect, ctx: ApplyContext): Promise<unknown>
       await gate();
       return void (await discord.sendDirectMessage({ guildId: effect.guildId, userId: effect.userId, content: effect.text }));
     case 'sendModLog':
+    case 'sendChannelMessage':
       await gate();
       return void (await discord.sendMessage({ channelId: effect.channelId, content: effect.text }));
     case 'postReportQueueItem':
