@@ -180,6 +180,41 @@ describe('booster recognition through the Gateway listener', () => {
     expect(w.posts).toHaveLength(2);
   });
 
+  it('a delayed update still showing A, after the reconnect check closed A for B, does not reopen A or block B', async () => {
+    // Codex round 4: REST shows B and closes A at B's start; a Gateway update from before B (premium_since A) arrives,
+    // then B's update. A was superseded, so it stays closed, and B opens and is thanked.
+    let restSaysB = false;
+    const w = app({ guard: true, lookup: async () => (restSaysB ? { inGuild: true, premiumSince: B } : undefined) });
+    w.update(A);
+    await w.settle();
+    restSaysB = true;
+    w.ready('session-2');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.all(w.checks);
+    expect(w.periods()).toEqual([[A.toISOString(), B.toISOString()]]);
+
+    w.update(A);
+    await w.settle();
+    expect(w.periods()).toEqual([[A.toISOString(), B.toISOString()]]);
+
+    w.update(B);
+    await w.settle();
+    expect(w.periods()).toEqual([
+      [A.toISOString(), B.toISOString()],
+      [B.toISOString(), null],
+    ]);
+    expect(w.posts).toEqual([
+      `${recognitionChannel}: Thanks for boosting the server, <@${user}>.`,
+      `${recognitionChannel}: Thanks for boosting the server, <@${user}>.`,
+    ]);
+
+    // B's later updates change nothing and post nothing more.
+    w.update(B);
+    await w.settle();
+    expect(w.open()).toEqual([B.toISOString()]);
+    expect(w.posts).toHaveLength(2);
+  });
+
   it('an end observed late is capped at the next boost\'s start, from a REST read or from a Gateway end', async () => {
     // Codex round 3, finding 3: A is closed at observation time, after B began; B's update arrives later.
     const restEnd = app({ guard: true, lookup: async () => ({ inGuild: true, premiumSince: null }) });
