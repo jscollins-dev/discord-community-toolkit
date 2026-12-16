@@ -278,21 +278,34 @@ describe('converging on Discord\'s state', () => {
     expect(await handle(w, updated(t0))).toEqual([]);
   });
 
-  it('closes an older open period at the new start and reopens the new one if a stale end had closed it', async () => {
+  it('cannot open an earlier boost after a later one was recorded, and reopens the later one if a stale end had closed it', async () => {
     const w = world(minutes(1));
-    // B (started at 200) was opened, closed by a stale end, and A (an earlier boost) is somehow open again.
+    // B (started at 200) was opened and closed by a stale end. A boost start only moves forward, so an earlier A
+    // (from a stale event) is refused and records nothing.
     await w.store.startBoostPeriod('b', { guildId, userId, startedAt: minutes(200) });
     await w.store.endBoostPeriod('b-end', { guildId, userId, startedAt: minutes(200), endedAt: minutes(250) });
-    await w.store.startBoostPeriod('a', { guildId, userId, startedAt: t0 });
+    expect(await w.store.startBoostPeriod('a', { guildId, userId, startedAt: t0 })).toEqual({ result: 'unchanged' });
     w.now = minutes(260);
     const effects = await handle(w, updated(minutes(200)));
-    expect(effects.map((e) => e.kind)).toEqual(['endBoostPeriod', 'reopenBoostPeriod']);
+    expect(effects.map((e) => e.kind)).toEqual(['reopenBoostPeriod']);
     await execute(w, effects);
-    expect(periods(w)).toEqual([
-      { startedAt: minutes(200).toISOString(), endedAt: null },
-      { startedAt: t0.toISOString(), endedAt: minutes(200).toISOString() },
-    ]);
+    expect(periods(w)).toEqual([{ startedAt: minutes(200).toISOString(), endedAt: null }]);
     expect(w.sent).toEqual([]);
+  });
+
+  it('does not reopen an earlier boost once a later one was recorded', async () => {
+    const w = world(minutes(1));
+    await w.store.startBoostPeriod('a', { guildId, userId, startedAt: t0 });
+    await w.store.endBoostPeriod('a-end', { guildId, userId, startedAt: t0, endedAt: minutes(100) });
+    await w.store.startBoostPeriod('b', { guildId, userId, startedAt: minutes(200) });
+    await w.store.endBoostPeriod('b-end', { guildId, userId, startedAt: minutes(200), endedAt: minutes(250) });
+    expect(await w.store.reopenBoostPeriod('a-reopen', { guildId, userId, startedAt: t0, endedAt: minutes(100) })).toEqual({ result: 'unchanged' });
+    // The refusal does not block the later boost.
+    expect(await w.store.reopenBoostPeriod('b-reopen', { guildId, userId, startedAt: minutes(200), endedAt: minutes(250) })).toEqual({ result: 'written' });
+    expect(periods(w)).toEqual([
+      { startedAt: t0.toISOString(), endedAt: minutes(100).toISOString() },
+      { startedAt: minutes(200).toISOString(), endedAt: null },
+    ]);
   });
 });
 
@@ -537,18 +550,15 @@ describe('an end observed after the next boost began', () => {
     ]);
   });
 
-  it('is capped when a stale end is undone by reopening the next boost', async () => {
+  it('cannot arise from an older boost recorded after the next one: that open is refused', async () => {
     const w = world(minutes(1));
-    // B (from 300) closed by a stale end at 400; an older A recorded after it, and ended late at 500.
+    // B (from 300) closed by a stale end at 400. An older A cannot be recorded after it, so nothing overlaps B.
     await w.store.startBoostPeriod('b', { guildId, userId, startedAt: minutes(300) });
     await w.store.endBoostPeriod('b-end', { guildId, userId, startedAt: minutes(300), endedAt: minutes(400) });
-    await w.store.startBoostPeriod('a', { guildId, userId, startedAt: t0 });
-    await w.store.endBoostPeriod('a-end', { guildId, userId, startedAt: t0, endedAt: minutes(500) });
+    expect(await w.store.startBoostPeriod('a', { guildId, userId, startedAt: t0 })).toEqual({ result: 'unchanged' });
+    expect(await w.store.endBoostPeriod('a-end', { guildId, userId, startedAt: t0, endedAt: minutes(500) })).toEqual({ result: 'unchanged' });
     expect(await w.store.reopenBoostPeriod('b-reopen', { guildId, userId, startedAt: minutes(300), endedAt: minutes(400) })).toEqual({ result: 'written' });
-    expect(periods(w)).toEqual([
-      { startedAt: minutes(300).toISOString(), endedAt: null },
-      { startedAt: t0.toISOString(), endedAt: minutes(300).toISOString() },
-    ]);
+    expect(periods(w)).toEqual([{ startedAt: minutes(300).toISOString(), endedAt: null }]);
   });
 });
 

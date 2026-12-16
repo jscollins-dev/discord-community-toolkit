@@ -215,6 +215,44 @@ describe('booster recognition through the Gateway listener', () => {
     expect(w.posts).toHaveLength(2);
   });
 
+  it('an update for an unseen boost that started before A, after the check closed A for B, records and posts nothing', async () => {
+    // Codex round 5: as round 4, then an update for a boost Z that started before A, then B's update. A member's boost
+    // start only moves forward, so Z is refused (no record, no thank-you), and B opens and is thanked once.
+    const Z = new Date(A.getTime() - 2 * 60_000); // still recent, so a wrongly opened Z would be thanked
+    let restSaysB = false;
+    const w = app({ guard: true, lookup: async () => (restSaysB ? { inGuild: true, premiumSince: B } : undefined) });
+    w.update(A);
+    await w.settle();
+    restSaysB = true;
+    w.ready('session-2');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.all(w.checks);
+    expect(w.periods()).toEqual([[A.toISOString(), B.toISOString()]]);
+
+    w.update(A);
+    await w.settle();
+    w.update(Z);
+    await w.settle();
+    expect(w.periods()).toEqual([[A.toISOString(), B.toISOString()]]);
+    expect(w.posts).toHaveLength(1);
+
+    w.update(B);
+    await w.settle();
+    expect(w.periods()).toEqual([
+      [A.toISOString(), B.toISOString()],
+      [B.toISOString(), null],
+    ]);
+    expect(w.posts).toEqual([
+      `${recognitionChannel}: Thanks for boosting the server, <@${user}>.`,
+      `${recognitionChannel}: Thanks for boosting the server, <@${user}>.`,
+    ]);
+
+    w.update(B);
+    await w.settle();
+    expect(w.open()).toEqual([B.toISOString()]);
+    expect(w.posts).toHaveLength(2);
+  });
+
   it('an end observed late is capped at the next boost\'s start, from a REST read or from a Gateway end', async () => {
     // Codex round 3, finding 3: A is closed at observation time, after B began; B's update arrives later.
     const restEnd = app({ guard: true, lookup: async () => ({ inGuild: true, premiumSince: null }) });
