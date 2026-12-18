@@ -13,7 +13,8 @@
       "@dctk/discord-node": ["./packages/discord-node/src/index.ts"],
       "@dctk/automod": ["./packages/automod/src/index.ts"],
       "@dctk/moderation": ["./packages/moderation/src/index.ts"],
-      "@dctk/reports": ["./packages/reports/src/index.ts"]
+      "@dctk/reports": ["./packages/reports/src/index.ts"],
+      "@dctk/recognition": ["./packages/recognition/src/index.ts"]
     }
   },
   "include": ["packages/*/src", "apps/*/src"]

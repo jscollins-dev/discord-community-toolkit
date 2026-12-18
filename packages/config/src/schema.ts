@@ -80,6 +80,21 @@ export const toolkitConfigSchema = z.strictObject({
         duplicateWindowSeconds: z.int().min(0).max(604_800).default(3_600),
       })
       .prefault({}),
+    recognition: z
+      .strictObject({
+        /** Off by default. On, it needs the Server Members intent (privileged) for member updates. */
+        enabled: z.boolean().default(false),
+        /**
+         * New server boosters get a thank-you in channelId, and every boost's start and end is recorded. The bot
+         * needs only View Channel and Send Messages there. Mentions in the thank-you never ping.
+         */
+        boosts: z.strictObject({ channelId: snowflake.optional() }).prefault({}),
+      })
+      .prefault({})
+      .refine((r) => !r.enabled || r.boosts.channelId !== undefined, {
+        message: 'recognition.boosts.channelId is required when recognition is enabled',
+        path: ['boosts', 'channelId'],
+      }),
   }),
   safety: z
     .strictObject({

@@ -3,7 +3,12 @@ export {
   attachGatewayEvents,
   toMessageCreated,
   toMemberJoined,
+  toMemberUpdated,
+  toMemberLeft,
+  fetchMemberBoostState,
   type GatewayEventHandlers,
+  type MemberUpdatePayload,
+  type MemberRemovePayload,
   type MessageLike,
   type JoinedMemberLike,
 } from './gateway-events.js';

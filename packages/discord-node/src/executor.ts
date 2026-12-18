@@ -145,7 +145,8 @@ interface ApplyContext extends ExecutorDeps, SharedState {
  *   wait, with no await in between) the mode is read again; full-stop, or pause-automation for automated batches,
  *   stops it there. Bookkeeping for an action already taken (its case and that case's mod-log line) still runs.
  * - Dependencies: an effect runs only if its dependsOn was applied, in this batch or an earlier run of it. A replayed
- *   record returns its original result: applied satisfies dependents, refused keeps them blocked.
+ *   record returns its original result: applied satisfies dependents, refused keeps them blocked. Exception: a
+ *   replayed boost start satisfies nothing, so a thank-you posts only from the run that opened the period.
  * - DMs are best-effort: a failure is recorded on the case (metadata.dm) and fails nothing else.
  */
 export function createExecutor(deps: ExecutorDeps): Executor {
@@ -249,7 +250,7 @@ function recordApplied(result: RecordResult): boolean {
 }
 
 function detailOf(result: RecordResult): EffectOutcome['detail'] {
-  if (result.result === 'written') return result.caseNumber === undefined ? undefined : { caseNumber: result.caseNumber };
+  if (result.result === 'written') return 'caseNumber' in result && result.caseNumber !== undefined ? { caseNumber: result.caseNumber } : undefined;
   return result;
 }
 
@@ -400,6 +401,26 @@ async function apply(effect: Effect, ctx: ApplyContext): Promise<EffectOutcome> 
       // Without its own line, a note case on the mute posts it.
       return effect.modLog ? postModLog(discord, effect, effect.modLog, effect.modLog.summary, {}) : { effect, status: 'applied' };
     }
+    case 'startBoostPeriod':
+    case 'endBoostPeriod':
+    case 'reopenBoostPeriod': {
+      const period = { guildId: effect.guildId, userId: effect.userId, startedAt: effect.startedAt };
+      const result =
+        effect.kind === 'startBoostPeriod'
+          ? await store.startBoostPeriod(key, period)
+          : effect.kind === 'endBoostPeriod'
+            ? await store.endBoostPeriod(key, { ...period, endedAt: effect.endedAt, ...(effect.superseded ? { superseded: true } : {}) })
+            : await store.reopenBoostPeriod(key, { ...period, endedAt: effect.endedAt });
+      if (!result) {
+        // A period opened by an earlier run (live, dry-run, or a replay of this batch) never authorizes a thank-you:
+        // only the run that opens it may post. A replayed end still lets the restart that depends on it open, and a
+        // reopen is never thanked.
+        const replayed = await replayedRecord(effect, store);
+        return effect.kind === 'startBoostPeriod' ? { ...replayed, alreadyApplied: false } : replayed;
+      }
+      // unchanged: already open (or no longer open), so a thank-you that depends on it is not posted.
+      return result.result === 'written' ? { effect, status: 'applied' } : { effect, status: 'refused', detail: result };
+    }
     case 'setKillSwitch': {
       const result = await store.setKillSwitch(key, {
         guildId: effect.guildId,
@@ -451,6 +472,7 @@ async function applyClaimed(effect: Effect, ctx: ApplyContext): Promise<unknown>
       await gate();
       return void (await discord.sendDirectMessage({ guildId: effect.guildId, userId: effect.userId, content: effect.text }));
     case 'sendModLog':
+    case 'sendChannelMessage':
       await gate();
       return void (await discord.sendMessage({ channelId: effect.channelId, content: effect.text }));
     case 'postReportQueueItem':

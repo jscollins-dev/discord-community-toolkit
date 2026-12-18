@@ -1,0 +1,15 @@
+{
+  "name": "@dctk/recognition",
+  "version": "0.0.0",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "description": "Member recognition: thanks new server boosters in a channel and records who boosts and since when. Depends only on @dctk/core.",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
+  },
+  "files": ["dist"],
+  "dependencies": {
+    "@dctk/core": "workspace:*"
+  }
+}

@@ -194,7 +194,7 @@ describe('readPortOf', () => {
   it('exposes reads only', () => {
     const port = readPortOf(createMemoryStore());
     expect(Object.keys(port).sort()).toEqual(
-      ['findOpenReport', 'getCase', 'getKillSwitch', 'getReport', 'isReportIntakeMuted', 'lastReportAt', 'listCases'].sort(),
+      ['boostPeriod', 'findOpenReport', 'getCase', 'getKillSwitch', 'getReport', 'isReportIntakeMuted', 'lastReportAt', 'listCases', 'openBoostPeriod', 'openBoostPeriods'].sort(),
     );
     expect(Object.isFrozen(port)).toBe(true);
   });

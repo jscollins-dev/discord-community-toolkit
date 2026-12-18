@@ -13,10 +13,13 @@ export type Handler<E extends CommunityEvent, Config = unknown> = (
   ctx: HandlerContext<Config>,
 ) => readonly Effect[] | Promise<readonly Effect[]>;
 
-/** Context for command and component handlers: config, clock, and read-only access to stored state. */
+/** Context for handlers that read stored state: config, clock, and read-only access to the store. */
 export interface InteractionContext<Config> extends HandlerContext<Config> {
   readonly read: ReadPort;
 }
+
+/** The same context, for Gateway event handlers that read stored state (such as recognition's boost handler). */
+export type EventContext<Config> = InteractionContext<Config>;
 
 /**
  * The interaction's answer. The handler cannot know whether its effects will apply (the kill switch, a failed

@@ -2,6 +2,11 @@ import type { MessageButton } from './commands.js';
 import type { EffectKind } from './effects.js';
 import type { Snowflake } from './events.js';
 import type {
+  BoostPeriod,
+  BoostPeriodEnd,
+  BoostPeriodReopen,
+  BoostPeriodResult,
+  BoostPeriodStart,
   CaseRecord,
   CaseType,
   DmStatus,
@@ -182,6 +187,36 @@ export interface Store {
    * claimed before.
    */
   setKillSwitch(key: string, input: KillSwitchChange): Promise<KillSwitchResult | undefined>;
+
+  /** The member's boost period that has not ended, if any. There is at most one per member. */
+  openBoostPeriod(guildId: Snowflake, userId: Snowflake): Promise<BoostPeriod | undefined>;
+  /** Every boost period in the guild that has not ended (one per boosting member, so few rows). */
+  openBoostPeriods(guildId: Snowflake): Promise<readonly BoostPeriod[]>;
+  /** The member's boost period that started at `startedAt`, open or closed. There is at most one per start. */
+  boostPeriod(guildId: Snowflake, userId: Snowflake, startedAt: Date): Promise<BoostPeriod | undefined>;
+  /**
+   * Opens a boost period, only if the member has none open, none with the same start, and none that started later
+   * (open or closed: a member's boost start only moves forward, so an older start is from a stale event). All three
+   * are checked in the same transaction (in SQL a partial unique index on the open period and a unique index on the
+   * start, plus a read of the member's latest start under a lock). A refused open writes nothing. When it opens
+   * one, any earlier period of the member that ended after input.startedAt is capped to end then, in the same
+   * transaction: an end observed late (a REST check or an end dispatch received after the new boost began) never
+   * leaves two periods overlapping. undefined when the key was claimed before.
+   */
+  startBoostPeriod(key: string, input: BoostPeriodStart): Promise<BoostPeriodResult | undefined>;
+  /**
+   * Sets endedAt on the member's open period that started at input.startedAt, and marks it superseded in the same
+   * write when input.superseded is set; 'unchanged' when there is no such open period. undefined when the key was
+   * claimed before.
+   */
+  endBoostPeriod(key: string, input: BoostPeriodEnd): Promise<BoostPeriodResult | undefined>;
+  /**
+   * Clears endedAt on the member's period that started at input.startedAt, only if it ended at input.endedAt, was not
+   * superseded, the member has no other period open, and no period of the member started later; 'unchanged'
+   * otherwise. Caps earlier periods as startBoostPeriod does. undefined
+   * when the key was claimed before.
+   */
+  reopenBoostPeriod(key: string, input: BoostPeriodReopen): Promise<BoostPeriodResult | undefined>;
 }
 
 /** The kill switch in force: the stored state if a moderator ever set one, otherwise the configured starting state. */
@@ -201,6 +236,9 @@ const READ_METHODS = [
   'findOpenReport',
   'lastReportAt',
   'isReportIntakeMuted',
+  'openBoostPeriod',
+  'openBoostPeriods',
+  'boostPeriod',
 ] as const satisfies readonly (keyof Store)[];
 
 /**
@@ -219,5 +257,8 @@ export function readPortOf(store: Store): ReadPort {
     findOpenReport: store.findOpenReport.bind(store),
     lastReportAt: store.lastReportAt.bind(store),
     isReportIntakeMuted: store.isReportIntakeMuted.bind(store),
+    openBoostPeriod: store.openBoostPeriod.bind(store),
+    openBoostPeriods: store.openBoostPeriods.bind(store),
+    boostPeriod: store.boostPeriod.bind(store),
   });
 }

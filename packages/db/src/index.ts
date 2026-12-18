@@ -6,6 +6,7 @@ export {
   reportIntakeMutes,
   appliedEffects,
   killSwitch,
+  boostPeriods,
   caseTypeOf,
   killSwitchStateOf,
   schemaEnums,

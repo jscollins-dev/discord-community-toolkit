@@ -19,7 +19,7 @@ export const Permission = {
 
 export type PermissionName = keyof typeof Permission;
 
-export type Feature = 'automod' | 'moderation' | 'reports';
+export type Feature = 'automod' | 'moderation' | 'reports' | 'recognition';
 
 const BASE: readonly PermissionName[] = ['ViewChannel', 'SendMessages', 'EmbedLinks', 'ReadMessageHistory'];
 
@@ -28,6 +28,8 @@ const BY_FEATURE: Readonly<Record<Feature, readonly PermissionName[]>> = {
   automod: [],
   moderation: ['KickMembers', 'BanMembers', 'ModerateMembers', 'ViewAuditLog'],
   reports: [],
+  // Booster thank-yous: View Channel and Send Messages in the recognition channel, which the base set covers.
+  recognition: [],
 };
 
 /** Slowmode and channel lock. Manage Roles is for the lock's permission overwrite on @everyone. */

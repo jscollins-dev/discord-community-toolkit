@@ -27,6 +27,16 @@ describe('defineConfig', () => {
     expect(config.modules.reports).toEqual({ enabled: true, cooldownSeconds: 300, duplicateWindowSeconds: 3_600 });
   });
 
+  it('keeps recognition off by default and needs a channel to turn it on', () => {
+    expect(defineConfig(minimal).modules.recognition).toEqual({ enabled: false, boosts: {} });
+    expect(() => defineConfig({ ...minimal, modules: { recognition: { enabled: true } } })).toThrow(/channelId is required/);
+    expect(() => defineConfig({ ...minimal, modules: { recognition: { enabled: true, boosts: { channelId: 'recognition' } } } })).toThrow(/Discord ID/);
+    const on = defineConfig({ ...minimal, modules: { recognition: { enabled: true, boosts: { channelId: '100000000000000005' } } } });
+    expect(on.modules.recognition).toEqual({ enabled: true, boosts: { channelId: '100000000000000005' } });
+    // A channel without enabled is allowed: set up first, switch on later.
+    expect(defineConfig({ ...minimal, modules: { recognition: { boosts: { channelId: '100000000000000005' } } } }).modules.recognition.enabled).toBe(false);
+  });
+
   it('rejects the old kill switch value and non-positive thresholds', () => {
     expect(() => defineConfig({ ...minimal, safety: { killSwitch: 'off' as never } })).toThrow();
     expect(() => defineConfig({ ...minimal, modules: { automod: { massMention: { mentions: 0 } } } })).toThrow();

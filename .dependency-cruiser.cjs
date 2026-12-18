@@ -5,7 +5,7 @@
  *   config                        zod.
  *   db                            drizzle-orm.
  *   discord-node                  core, config, discord.js, and node:http / node:net for /readyz.
- *   automod, moderation, reports  core. No discord.js, no Drizzle, no Node built-ins, no other toolkit package.
+ *   automod, moderation, reports, recognition  core. No discord.js, no Drizzle, no Node built-ins, no other toolkit package.
  *   apps/*                        anything.
  *
  * Test files (*.test.ts) follow the same rules as their package, and may also import @dctk/core/testing,
@@ -38,6 +38,7 @@ const PACKAGES = {
   automod: { allow: [pkg('core')] },
   moderation: { allow: [pkg('core')] },
   reports: { allow: [pkg('core')] },
+  recognition: { allow: [pkg('core')] },
 };
 
 /** Extra imports a test file may use on top of its package's allowance. Node built-ins are allowed separately. */

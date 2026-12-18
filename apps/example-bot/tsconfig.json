@@ -12,6 +12,7 @@
     { "path": "../../packages/config" },
     { "path": "../../packages/discord-node" },
     { "path": "../../packages/automod" },
-    { "path": "../../packages/reports" }
+    { "path": "../../packages/reports" },
+    { "path": "../../packages/recognition" }
   ]
 }
