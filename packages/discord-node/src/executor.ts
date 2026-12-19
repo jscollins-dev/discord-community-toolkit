@@ -6,6 +6,7 @@ import {
   type BotMessage,
   type CaseMetadata,
   type CaseRecord,
+  type ChannelLockEntry,
   type ChannelLockState,
   type ClaimOutcome,
   type DiscordPort,
@@ -118,18 +119,13 @@ function chainOn(locks: Map<string, Promise<unknown>>) {
 interface SharedState {
   readonly chainReport: <T>(key: string, fn: () => Promise<T>) => Promise<T>;
   readonly chainChannel: <T>(key: string, fn: () => Promise<T>) => Promise<T>;
-  /**
-   * Channels this process locked or unlocked: what the open lock replaced, or null once unlocked. Read before the
-   * lock cases, so a lock whose case is not written yet (or failed to write) is still known in this process.
-   */
-  readonly channelLocks: Map<string, ChannelLockState | null>;
 }
 
 interface ApplyContext extends ExecutorDeps, SharedState {
   readonly dryRun: boolean;
   /** Throws Stopped if the kill switch now stops new actions. Call right before the Discord call. */
   readonly gate: () => Promise<void>;
-  /** What each channel lock in this batch replaced, by the lock's key, for its case. */
+  /** What @everyone held before each channel lock in this batch, by the lock's key, for its case. */
   readonly lockStates: Map<string, ChannelLockState>;
   /** How each DM in this batch went (this run or, on replay, the first run), by its key. */
   readonly dmResults: Map<string, DmStatus>;
@@ -153,7 +149,6 @@ export function createExecutor(deps: ExecutorDeps): Executor {
   const shared: SharedState = {
     chainReport: chainOn(new Map()),
     chainChannel: chainOn(new Map()),
-    channelLocks: new Map(),
   };
 
   return {
@@ -256,9 +251,12 @@ function detailOf(result: RecordResult): EffectOutcome['detail'] {
 
 const LOCK_KEY = 'lockReplaced.';
 
-/** A lock case keeps what the lock replaced, flat, so an unlock can put it back. */
+/** Marks a lock case whose prior state is in the store's channel lock, not only on the case. */
+const LOCK_STORED = 'lockStored';
+
+/** A lock case also keeps what @everyone held, flat, as releases without a stored channel lock did. */
 function lockMetadata(state: ChannelLockState): CaseMetadata {
-  return Object.fromEntries(CHANNEL_LOCK_PERMISSIONS.map((p) => [LOCK_KEY + p, state[p]]));
+  return { ...Object.fromEntries(CHANNEL_LOCK_PERMISSIONS.map((p) => [LOCK_KEY + p, state[p]])), [LOCK_STORED]: true };
 }
 
 function lockStateOf(lockCase: CaseRecord): ChannelLockState | undefined {
@@ -267,12 +265,36 @@ function lockStateOf(lockCase: CaseRecord): ChannelLockState | undefined {
   return Object.fromEntries(entries) as ChannelLockState;
 }
 
-/** What the channel's open toolkit lock replaced, if there is one: this process's record first, then the cases. */
-async function openLock(ctx: ApplyContext, guildId: Snowflake, channelId: Snowflake): Promise<ChannelLockState | undefined> {
-  const known = ctx.channelLocks.get(`${guildId}\u0000${channelId}`);
-  if (known !== undefined) return known ?? undefined;
-  const latest = await ctx.store.latestChannelCase(guildId, channelId, ['lock', 'unlock']);
-  return latest?.type === 'lock' ? lockStateOf(latest) : undefined;
+/**
+ * A lock taken before channel locks were stored: it changed only @everyone, and only its case says what that held.
+ * A case marked LOCK_STORED is not one: with nothing stored, that lock was already undone.
+ */
+async function caseOnlyLock(store: Store, guildId: Snowflake, channelId: Snowflake): Promise<readonly ChannelLockEntry[] | undefined> {
+  const latest = await store.latestChannelCase(guildId, channelId, ['lock', 'unlock']);
+  if (latest?.type !== 'lock' || latest.metadata[LOCK_STORED] === true) return undefined;
+  const before = lockStateOf(latest);
+  return before && [{ id: guildId, type: 'role', lockTo: 'deny', existed: true, before }];
+}
+
+const LOCKED: ChannelLockState = { SendMessages: 'deny', SendMessagesInThreads: 'deny', CreatePublicThreads: 'deny', CreatePrivateThreads: 'deny' };
+const OPEN: ChannelLockState = { SendMessages: 'allow', SendMessagesInThreads: 'allow', CreatePublicThreads: 'allow', CreatePrivateThreads: 'allow' };
+
+/**
+ * Writes one group of overwrites at a time. Every write in a group is tried, so as much as possible is done; if one
+ * failed, the groups after it are left alone and the first error is thrown.
+ */
+async function inGroups(groups: readonly (readonly ChannelLockEntry[])[], write: (entry: ChannelLockEntry) => Promise<void>): Promise<void> {
+  for (const group of groups) {
+    const errors: unknown[] = [];
+    for (const entry of group) {
+      try {
+        await write(entry);
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length > 0) throw errors[0];
+  }
 }
 
 /** Posts the mod-log line a record carries. The record is already stored, so a failed post is reported, not undone. */
@@ -484,31 +506,47 @@ async function applyClaimed(effect: Effect, ctx: ApplyContext): Promise<unknown>
 }
 
 /**
- * Locks or unlocks a channel, one operation per channel at a time, so two locks cannot both capture the state
- * before either is recorded. A lock remembers what it replaced (in this process, and on its case); an unlock
- * restores exactly that and is refused when there is no open toolkit lock. After a restart with a lock whose case
- * was never written, the unlock is refused and staff unlock the channel by hand (channelControls is off by default).
- * The same goes for a second lock whose case was not saved and is replayed by a fresh process: the replay saves a
- * newer lock case without the recovery snapshot (only the old process held it, and the used key keeps the lock from
- * running again), so the unlock is refused and staff unlock by hand.
+ * Locks or unlocks a channel, one operation per channel at a time.
+ *
+ * A lock saves what it is about to change, then writes: the bot's and the exempt roles' allows first (so neither is
+ * shut out by the denies), then the denies. Locking a locked channel keeps the state from before the first lock and
+ * adds any overwrite that has allowed posting since. An unlock restores in the reverse order and forgets the lock
+ * only once every overwrite is back, so a lock or unlock that fails partway can be run again or undone.
  */
 async function applyChannelLock(effect: EffectOf<'setChannelLock'>, ctx: ApplyContext): Promise<undefined> {
-  const channelKey = `${effect.guildId}\u0000${effect.channelId}`;
-  const base = { guildId: effect.guildId, channelId: effect.channelId, reason: effect.reason };
-  const open = await openLock(ctx, effect.guildId, effect.channelId);
+  const { discord, store } = ctx;
+  const { guildId, channelId, reason } = effect;
+  const stored = await store.getChannelLock(guildId, channelId);
+  const held = stored ?? (await caseOnlyLock(store, guildId, channelId));
+  const at = ({ id, type }: ChannelLockEntry) => ({ guildId, channelId, reason, id, type });
+  const group = (entries: readonly ChannelLockEntry[], lockTo: ChannelLockEntry['lockTo']) => entries.filter((e) => e.lockTo === lockTo);
+
   if (!effect.locked) {
-    if (!open) throw new NotLocked();
+    if (!held) throw new NotLocked();
     await ctx.gate();
-    await ctx.discord.setChannelLock({ ...base, locked: false, restore: open });
-    ctx.channelLocks.set(channelKey, null);
+    await inGroups([group(held, 'deny'), group(held, 'allow').reverse()], (e) =>
+      discord.setChannelOverwrite({ ...at(e), permissions: e.before, restore: true, existed: e.existed }),
+    );
+    await store.deleteChannelLock(guildId, channelId);
     return undefined;
   }
-  await ctx.gate();
-  const before = await ctx.discord.setChannelLock({ ...base, locked: true });
-  // Locking a locked channel keeps the state from before the first lock, so one unlock restores it.
-  const original = open ?? before;
-  ctx.channelLocks.set(channelKey, original);
-  ctx.lockStates.set(effect.idempotencyKey, original);
+
+  const plan = await discord.planChannelLock({ guildId, channelId, exemptRoleIds: effect.exemptRoleIds });
+  const merged = [...(held ?? []), ...plan.filter((p) => !held?.some((h) => h.id === p.id))];
+  await store.saveChannelLock(guildId, channelId, merged);
+  try {
+    await ctx.gate();
+  } catch (error) {
+    // Nothing was written to Discord: keep no record of a lock that did not start.
+    if (stored) await store.saveChannelLock(guildId, channelId, stored);
+    else await store.deleteChannelLock(guildId, channelId);
+    throw error;
+  }
+  await inGroups([group(plan, 'allow'), group(plan, 'deny')], (e) =>
+    discord.setChannelOverwrite({ ...at(e), permissions: e.lockTo === 'allow' ? OPEN : LOCKED, restore: false }),
+  );
+  const everyone = merged.find((e) => e.id === guildId);
+  if (everyone) ctx.lockStates.set(effect.idempotencyKey, everyone.before);
   return undefined;
 }
 

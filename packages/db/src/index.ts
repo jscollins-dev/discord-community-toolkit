@@ -1,5 +1,6 @@
 export {
   modCases,
+  channelLocks,
   caseNotes,
   reports,
   reportIntakes,

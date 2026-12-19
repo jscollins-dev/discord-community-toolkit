@@ -6,7 +6,8 @@ import type { KillSwitchState, Snowflake } from '@dctk/core';
  */
 export interface ModerationConfig {
   readonly channels: { readonly modLog: Snowflake };
-  readonly roles: { readonly moderators: readonly Snowflake[] };
+  /** lockExempt: roles that keep posting in a locked channel, besides the moderators. */
+  readonly roles: { readonly moderators: readonly Snowflake[]; readonly lockExempt?: readonly Snowflake[] };
   readonly modules: {
     readonly moderation: {
       /** Best-effort DM to the affected member. */

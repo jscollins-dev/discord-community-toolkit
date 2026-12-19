@@ -76,6 +76,7 @@ export {
   readPortOf,
   killSwitchOf,
   CHANNEL_LOCK_PERMISSIONS,
+  type ChannelLockEntry,
   type ChannelLockPermission,
   type ChannelLockState,
   type Clock,

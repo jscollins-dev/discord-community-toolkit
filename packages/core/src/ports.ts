@@ -32,11 +32,23 @@ export interface Clock {
 
 export const systemClock: Clock = { now: () => new Date() };
 
-/** The @everyone permissions a channel lock changes. */
+/** The permissions a channel lock changes. */
 export const CHANNEL_LOCK_PERMISSIONS = ['SendMessages', 'SendMessagesInThreads', 'CreatePublicThreads', 'CreatePrivateThreads'] as const;
 export type ChannelLockPermission = (typeof CHANNEL_LOCK_PERMISSIONS)[number];
-/** What @everyone's overwrite held for each lock permission. */
+/** What one channel overwrite holds for each lock permission. */
 export type ChannelLockState = Readonly<Record<ChannelLockPermission, 'allow' | 'deny' | 'inherit'>>;
+
+/** One channel overwrite a lock changes: who it is for, what the lock sets, and what it held before. */
+export interface ChannelLockEntry {
+  /** A role ID (the guild ID is @everyone) or a member ID. */
+  readonly id: Snowflake;
+  readonly type: 'role' | 'member';
+  /** 'allow' for the bot and the roles that keep posting, 'deny' for everyone else. */
+  readonly lockTo: 'allow' | 'deny';
+  /** false when the channel had no such overwrite, so an unlock removes it again. */
+  readonly existed: boolean;
+  readonly before: ChannelLockState;
+}
 
 /** A message the bot posts in a staff channel: text and, optionally, buttons. Mentions never ping. */
 export interface BotMessage {
@@ -58,12 +70,22 @@ export interface DiscordPort {
   /** 0 turns slowmode off. */
   setSlowmode(input: { guildId: Snowflake; channelId: Snowflake; seconds: number; reason: string }): Promise<void>;
   /**
-   * Locking denies @everyone the CHANNEL_LOCK_PERMISSIONS and returns what @everyone's overwrite held for them
-   * before. Unlocking puts `restore` back (from the lock's case), so a channel that was read-only stays read-only.
+   * Reads the channel and returns every overwrite a lock has to set now, with what each holds: first the bot's own
+   * member overwrite, then each exempt role that exists (all 'allow'), then @everyone and every other role or
+   * non-exempt member overwrite that allows a lock permission (all 'deny'). Writes nothing.
    */
-  setChannelLock(
-    input: { guildId: Snowflake; channelId: Snowflake; reason: string } & ({ locked: true } | { locked: false; restore: ChannelLockState }),
-  ): Promise<ChannelLockState>;
+  planChannelLock(input: { guildId: Snowflake; channelId: Snowflake; exemptRoleIds: readonly Snowflake[] }): Promise<readonly ChannelLockEntry[]>;
+  /**
+   * Sets the CHANNEL_LOCK_PERMISSIONS of one overwrite and keeps its other permissions. Does nothing when the role
+   * or member is gone. With `restore` (an unlock) it also does nothing when the overwrite was removed since the
+   * lock, and removes one the lock created (`existed` false) if nothing else is set on it.
+   */
+  setChannelOverwrite(
+    input: { guildId: Snowflake; channelId: Snowflake; reason: string; id: Snowflake; type: 'role' | 'member'; permissions: ChannelLockState } & (
+      | { restore: false }
+      | { restore: true; existed: boolean }
+    ),
+  ): Promise<void>;
   /**
    * A direct message about something in this guild. The adapter names the guild in it, since handlers do not know
    * its name. Throws when the member does not accept DMs from the bot.
@@ -146,6 +168,19 @@ export interface Store {
   caseByKey(key: string): Promise<CaseRecord | undefined>;
   /** The newest case of one of these types on this channel, such as the last lock or unlock. Executor use. */
   latestChannelCase(guildId: Snowflake, channelId: Snowflake, types: readonly CaseType[]): Promise<CaseRecord | undefined>;
+
+  /**
+   * What the channel's open lock changed, as saved by saveChannelLock; undefined when none is saved. Executor use.
+   * SQL: SELECT overwrites FROM channel_locks WHERE guild_id = $1 AND channel_id = $2
+   */
+  getChannelLock(guildId: Snowflake, channelId: Snowflake): Promise<readonly ChannelLockEntry[] | undefined>;
+  /**
+   * Saves (inserts or replaces) the channel's lock. The executor calls it before the first Discord write, so a
+   * restart or a partly applied lock can still be undone. Executor use.
+   */
+  saveChannelLock(guildId: Snowflake, channelId: Snowflake, entries: readonly ChannelLockEntry[]): Promise<void>;
+  /** Forgets the channel's lock, after everything it changed was put back. Executor use. */
+  deleteChannelLock(guildId: Snowflake, channelId: Snowflake): Promise<void>;
 
   /**
    * Files a report, rechecking intake inside the same transaction: muted, then the reporter's cooldown (duplicates

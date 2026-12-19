@@ -289,7 +289,7 @@ describe('channel controls', () => {
   });
 
   it('emit the channel effect and a case when enabled', async () => {
-    const cfg = { ...config, modules: { moderation: { dm: true, channelControls: true } } };
+    const cfg = { ...config, roles: { ...config.roles, lockExempt: ['100000000000000999'] }, modules: { moderation: { dm: true, channelControls: true } } };
     const slow = await run(command('slowmode', { channel: ids.channel, seconds: 30, reason: 'raid' }), cfg);
     expect(slow.effects).toMatchObject([
       { kind: 'setSlowmode', channelId: ids.channel, seconds: 30 },
@@ -302,6 +302,8 @@ describe('channel controls', () => {
       const result = await run(command(name, { channel: ids.channel, reason: 'raid' }), cfg);
       const [action, kase] = result.effects;
       expect(action).toMatchObject({ kind: 'setChannelLock', idempotencyKey: `interaction-1:${name}`, channelId: ids.channel, locked });
+      // The roles that keep posting: the moderator roles, then any configured only for that.
+      expect(action).toMatchObject({ exemptRoleIds: [...cfg.roles.moderators, '100000000000000999'] });
       // The case is recorded only if the lock change applied (a refused unlock records nothing) and names the channel.
       expect(kase).toMatchObject({ kind: 'recordCase', dependsOn: `interaction-1:${name}`, case: { type: name, channelId: ids.channel, targetUserId: null } });
       const refused = await execute(createMemoryStore(), [{ ...action!, reason: ' ' } as Effect, kase!]);

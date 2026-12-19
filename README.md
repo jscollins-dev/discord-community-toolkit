@@ -76,6 +76,35 @@ another feature package fails the build. Test files follow their package's rules
 the other vitest loaders are checked against the same rules. The check also fails if any `.ts` file under
 `packages/*/src` or `apps/*/src` was not checked, or if `src` holds any other file type except `.json` data.
 
+## Channel lock
+
+`/lock` (needs `modules.moderation.channelControls`) stops everyone below staff posting in a channel: Send Messages,
+Send Messages in Threads, Create Public Threads and Create Private Threads. Staff are the roles in
+`roles.moderators` plus `roles.lockExempt` (posting only; no moderation commands), and the bot.
+
+In the channel's overwrites, a lock first allows those four for the bot (on its own member overwrite) and for each
+staff role, then denies them on @everyone and on every other role or non-staff member overwrite that allows any of
+them. A role with no overwrite is covered by the @everyone deny. Other permissions are not changed. A staff
+member's own overwrite is not changed, so a deny there still applies.
+
+`/unlock` puts those four back on every overwrite the lock changed, exactly as they were, and removes an overwrite
+the lock created (unless something else has been set on it since). What they held is saved in the `Store`
+(`channelLocks` in `@dctk/db`) before the first write to Discord, so a restart or a partly applied lock can still be
+undone, and a failed `/unlock` can be run again.
+
+While a channel is locked:
+
+- A role or member **granted an overwrite that allows posting** (a new role included) can post. Run `/lock` again:
+  it denies it too and remembers what it held. The state from before the first lock is kept.
+- A hand edit of those four on an overwrite the lock changed is undone by `/unlock`.
+- An overwrite removed by hand, or with its deleted role, is not recreated by `/unlock`.
+- A member who gains a staff role keeps any deny the lock put on their own overwrite until `/unlock`.
+- Administrators, the server owner and webhooks are not affected by overwrites.
+- Unlocking by hand does not tell the bot: the next `/unlock` still restores the saved state.
+
+The bot needs Manage Roles, and must hold the four permissions itself in the server or the channel's category:
+Discord lets a bot allow or deny only what it holds.
+
 ## Using it in your own bot
 
 Your app composes the packages with your own config, a Postgres `Store`, and your migrations:
