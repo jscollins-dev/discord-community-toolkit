@@ -240,6 +240,8 @@ export interface EffectOutcome {
   readonly status: EffectStatus;
   readonly why?: SkipReason;
   readonly detail?: OutcomeDetail;
+  /** Warnings about an applied action that whoever ran the command must see, also when no mod-log line gets out. */
+  readonly notes?: readonly string[];
   /**
    * For status 'duplicate': the earlier run of this key was applied. Effects that depend on it may run (their own
    * keys stop them repeating), so a record lost after its action succeeded is written on replay.

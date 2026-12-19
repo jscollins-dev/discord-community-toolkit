@@ -123,12 +123,13 @@ export function createDiscordJsPort(client: Client): DiscordPort {
       const current = channel.permissionOverwrites.cache.get(id);
       if ((input.type === 'role' && !guild.roles.cache.has(id)) || (input.restore && !current)) return;
       const named = CHANNEL_LOCK_PERMISSIONS.filter((p) => permissions[p] !== undefined);
+      // Created by the lock and holding nothing but the lock permissions: remove it rather than leave it empty.
+      const remove = input.restore && !input.existed && current !== undefined && onlyLockBits(current) && CHANNEL_LOCK_PERMISSIONS.every((p) => permissions[p] === 'inherit');
       // Nothing to change: no write, so one Discord would reject cannot hold up the rest of an unlock.
-      if (current && named.every((p) => stateOf(current)[p] === permissions[p])) return;
+      if (!remove && current && named.every((p) => stateOf(current)[p] === permissions[p])) return;
       await input.beforeWrite();
       try {
-        // Created by the lock and holding nothing but the lock permissions: remove it rather than leave it empty.
-        if (input.restore && !input.existed && current && onlyLockBits(current) && CHANNEL_LOCK_PERMISSIONS.every((p) => permissions[p] === 'inherit')) {
+        if (remove) {
           await channel.permissionOverwrites.delete(id, reason);
           return;
         }

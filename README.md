@@ -87,11 +87,16 @@ staff role, then denies them on @everyone and on every other role or non-staff m
 them. A role with no overwrite is covered by the @everyone deny. Other permissions are not changed. A staff
 member's own overwrite is not changed, so a deny there still applies.
 
-A lock gives a staff role nothing it lacked: it never flips a deny on the role's own overwrite, and allows only what
-the role holds through its own or @everyone's server permissions. So a staff member who could post only because of
-an allow the lock removes (a member role's overwrite, say, while the staff role's overwrite denies it, or neither
-the role nor @everyone holds it server-wide) cannot while locked. The other way round, a staff role's allow does
-override a deny from another role that member holds.
+A lock never flips a deny on a staff role's own overwrite, and allows only what the role holds through its own or
+@everyone's server permissions. That leaves two edges while a channel is locked:
+
+- A staff role that holds one of the four server-wide gets an allow for it, **even where the channel denied
+  @everyone**: that staff role can post where it could not before the lock.
+- A staff member who could post **only through an allow the lock removes** (a member role's overwrite, say), and who
+  does not qualify for a staff allow (the staff role's overwrite denies it, or neither the role nor @everyone holds
+  it server-wide), cannot post.
+
+A staff role's allow also overrides a deny from another role that member holds.
 
 `/lock` works on channels, not on a thread or forum post: lock the parent channel.
 
@@ -106,8 +111,11 @@ A channel that matched its category's permissions before the lock stops doing so
 made then does not reach it. The bot does not sync it back; if it does not match after `/unlock`, the unlock's
 mod-log line says so.
 
-A lock from an earlier release is undone from its lock cases. If none recorded what @everyone held, `/unlock` says
-so, and a new `/lock` notes in the mod-log that @everyone's deny will stay.
+A lock from an earlier release is undone from its lock cases. If an earlier one of them recorded nothing, what is
+restored on @everyone may not be the original, and `/lock` and `/unlock` say so; if none recorded anything, `/unlock`
+changes nothing and says so. Once unlocked, the `Store` marks those cases as done, so they are not replayed.
+
+These warnings and the category one are also added to the moderator's reply, in case the mod-log post fails.
 
 Run one bot process. Locks and unlocks of a channel are queued in that process; two processes sharing a database
 could lose a lock's saved state.

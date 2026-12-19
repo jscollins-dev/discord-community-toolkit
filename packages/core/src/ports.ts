@@ -52,6 +52,11 @@ export interface ChannelLockEntry {
   readonly synced?: boolean;
   /** On @everyone: an earlier lock recorded nothing usable, so `before` may be that lock's own deny. */
   readonly priorUnknown?: boolean;
+  /**
+   * Set on the only entry of what is saved after unlocking a lock that only its cases described: not an open lock,
+   * and lock cases numbered up to this are not to be replayed.
+   */
+  readonly closedThroughCase?: number;
 }
 
 /** An entry as planned: `set` is what the lock writes now. It is not stored. */

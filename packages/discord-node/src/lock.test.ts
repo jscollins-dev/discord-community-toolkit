@@ -499,6 +499,77 @@ describe('channel lock', () => {
     expect(bare.guild.writes).toEqual([]);
   });
 
+  it('does not replay a v0.2.5 lock when the unlock case never saved, and still reads a newer one', async () => {
+    const guild = fakeGuild([role(G, 0n, POSTING), ...START.slice(1)]);
+    const store = createMemoryStore();
+    await v025(store, 'first', metadata('allow'));
+    await bot(guild, {
+      ...store,
+      createCase: async () => {
+        throw new Error('connection reset');
+      },
+    }).unlock();
+    // A moderator's fresh deny stays.
+    guild.state.get(G)!.allow = 0n;
+    guild.state.get(G)!.deny = P.SendMessages;
+    const run = bot(guild, store);
+    expect((await run.unlock()).detail).toEqual({ result: 'not-locked' });
+    expect(guild.state.get(G)).toEqual(role(G, 0n, P.SendMessages));
+    // Rolled back and locked again by v0.2.5: that newer case does unlock.
+    await v025(store, 'second', metadata('inherit'));
+    expect((await run.unlock()).status).toBe('applied');
+    expect(guild.state.get(G)).toEqual(role(G));
+  });
+
+  it('warns that a reconstructed original may be wrong when an earlier lock case recorded nothing', async () => {
+    // One bit was changed by hand before v0.2.5 locked again: the later case is not all denies.
+    const { store, execute, modLog } = setup([role(G, 0n, POSTING), ...START.slice(1)]);
+    await v025(store, 'first', {});
+    await v025(store, 'second', { ...metadata('deny'), 'lockReplaced.SendMessages': 'allow' });
+    const reply = replyFor({ content: 'Unlocked.', ephemeral: true }, await execute('unlock'));
+    expect(modLog.at(-1)).toContain('may not be the original');
+    expect(reply.content).toContain('may not be the original');
+  });
+
+  it('removes an overwrite the lock created even when its four bits were already cleared by hand', async () => {
+    const { guild, lock, unlock } = setup();
+    const before = guild.snapshot();
+    await lock();
+    guild.state.set(MODERATOR, role(MODERATOR));
+    expect((await unlock()).status).toBe('applied');
+    expect(guild.snapshot()).toEqual(before);
+  });
+
+  it('tells the moderator about category sync and an unknown original when the mod-log post fails', async () => {
+    for (const legacy of [false, true]) {
+      const start = legacy ? [role(G, 0n, POSTING), ...START.slice(1)] : START;
+      const { guild, store } = setup(start);
+      guild.category.overwrites = start;
+      if (legacy) {
+        await v025(store, 'first', {});
+        await v025(store, 'second', metadata('allow'));
+      }
+      const discord = createDiscordJsPort(guild.connect());
+      const executor = createExecutor({
+        discord: {
+          ...discord,
+          sendMessage: async () => {
+            throw new Error('missing access');
+          },
+        },
+        store,
+        mode: async () => ({ killSwitch: 'normal', dryRun: false }),
+        reportQueue: { channelId: MOD_LOG, render: () => ({ content: '' }) },
+      });
+      const run = async (type: 'lock' | 'unlock') => replyFor({ content: 'Done.', ephemeral: true }, await executor.execute(command(type), 'manual')).content;
+      await run('lock');
+      guild.category.overwrites = [role(G, 0n, P.ViewChannel)];
+      const reply = await run('unlock');
+      expect(reply).toContain('mod-log post failed');
+      expect(reply).toContain(legacy ? 'may not be the original' : 'do not now');
+    }
+  });
+
   it('reads the kill switch before every overwrite write and stays recoverable', async () => {
     for (const type of ['lock', 'unlock'] as const) {
       // Full-stop turns on during the fetch that precedes write number `stopAt`.

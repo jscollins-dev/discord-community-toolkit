@@ -125,7 +125,8 @@ export const caseNotes = pgTable(
 
 /**
  * A locked channel's prior permission overwrites, written before the lock touches Discord and deleted once an
- * unlock has put them back. One row per locked channel.
+ * unlock has put them back. One row per locked channel; an unlock of a lock from an earlier release leaves a row
+ * that marks its lock cases as done.
  */
 export const channelLocks = pgTable(
   'channel_locks',
@@ -143,6 +144,7 @@ export const channelLocks = pgTable(
           before: Record<'SendMessages' | 'SendMessagesInThreads' | 'CreatePublicThreads' | 'CreatePrivateThreads', 'allow' | 'deny' | 'inherit'>;
           synced?: boolean;
           priorUnknown?: boolean;
+          closedThroughCase?: number;
         }[]
       >()
       .notNull(),

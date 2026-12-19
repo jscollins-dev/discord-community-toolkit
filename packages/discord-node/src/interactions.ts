@@ -284,6 +284,12 @@ function notApplied(o: EffectOutcome, refusalExplains: boolean): boolean {
  * (notifyUser) never changes the reply.
  */
 export function replyFor(reply: HandlerReply | undefined, result: ExecutionResult): { content: string; ephemeral: boolean; overridden: boolean } {
+  const answer = outcomeReply(reply, result);
+  const notes = result.outcomes.flatMap((o) => o.notes ?? []);
+  return notes.length === 0 ? answer : { content: [answer.content, ...notes].join('\n'), ephemeral: true, overridden: true };
+}
+
+function outcomeReply(reply: HandlerReply | undefined, result: ExecutionResult): ReturnType<typeof replyFor> {
   const base = reply ?? { content: 'Done.', ephemeral: true };
   // The planner skips a key repeated within the batch; the original's outcome speaks for both.
   const ranKeys = new Set(
