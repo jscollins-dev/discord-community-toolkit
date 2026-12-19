@@ -129,6 +129,7 @@ describe('executor', () => {
     untimeoutMember: async () => void calls.push('untimeout'),
     unbanMember: async () => void calls.push('unban'),
     setSlowmode: async () => void calls.push('slowmode'),
+    describeChannel: async () => ({ thread: false }),
     planChannelLock: async () => [],
     setChannelOverwrite: async () => void calls.push('overwrite'),
     sendDirectMessage: async () => void calls.push('dm'),

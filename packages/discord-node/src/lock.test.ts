@@ -9,6 +9,7 @@ import { Client, GatewayIntentBits, OverwriteType, PermissionFlagsBits as P, RES
 import { describe, expect, it } from 'vitest';
 import { createDiscordJsPort } from './discord-port.js';
 import { createExecutor } from './executor.js';
+import { LOCK_INCOMPLETE_REPLY, replyFor, UNLOCK_INCOMPLETE_REPLY } from './interactions.js';
 
 const G = '100000000000000001';
 const MOD_LOG = '100000000000000002';
@@ -28,6 +29,8 @@ const MOD = '300000000000000012';
 const QA = '300000000000000013';
 const GUEST = '300000000000000014';
 const LEFT = '300000000000000015';
+const CATEGORY = '500000000000000002';
+const THREAD = '500000000000000003';
 
 const POSTING = P.SendMessages | P.SendMessagesInThreads | P.CreatePublicThreads | P.CreatePrivateThreads;
 
@@ -61,6 +64,11 @@ function fakeGuild(overwrites: readonly Overwrite[]) {
   /** Overwrite IDs whose writes fail. */
   const failing = new Set<string>();
   const writes: string[] = [];
+  /** The channel's category, when it has one. */
+  const category: { overwrites?: readonly Overwrite[] } = {};
+  /** Runs after each channel read. */
+  const hooks: { afterChannelRead?: () => void } = {};
+  const apiOverwrites = (list: Iterable<Overwrite>) => [...list].map((o) => ({ id: o.id, type: o.type, allow: String(o.allow), deny: String(o.deny) }));
   const apiError = (code: number) => Object.assign(new Error(`api error ${code}`), { code });
   const apiRole = (id: string) => ({
     id,
@@ -81,7 +89,8 @@ function fakeGuild(overwrites: readonly Overwrite[]) {
     type: 0,
     name: 'general',
     position: 0,
-    permission_overwrites: [...state.values()].map((o) => ({ id: o.id, type: o.type, allow: String(o.allow), deny: String(o.deny) })),
+    parent_id: category.overwrites ? CATEGORY : null,
+    permission_overwrites: apiOverwrites(state.values()),
   });
 
   /** A new client over the same guild, as after a restart. */
@@ -91,7 +100,17 @@ function fakeGuild(overwrites: readonly Overwrite[]) {
     const rest = client.rest as unknown as Record<'get' | 'put' | 'delete', (route: string, options?: { body?: unknown }) => Promise<unknown>>;
     rest.get = async (route) => {
       if (route === Routes.guild(G)) return { id: G, name: 'Test', owner_id: OWNER, roles: [...roles.keys()].map(apiRole), emojis: [], stickers: [], features: [] };
-      if (route === Routes.channel(CHANNEL)) return apiChannel();
+      if (route === Routes.channel(CHANNEL)) {
+        const read = apiChannel();
+        hooks.afterChannelRead?.();
+        return read;
+      }
+      if (route === Routes.channel(CATEGORY)) {
+        return { id: CATEGORY, guild_id: G, type: 4, name: 'area', position: 0, permission_overwrites: apiOverwrites(category.overwrites ?? []) };
+      }
+      if (route === Routes.channel(THREAD)) {
+        return { id: THREAD, guild_id: G, type: 11, name: 'post', parent_id: CHANNEL, thread_metadata: { archived: false, auto_archive_duration: 60, archive_timestamp: '2026-01-01T00:00:00.000Z', locked: false } };
+      }
       const id = route.split('/').at(-1) as string;
       if (route === Routes.guildMember(G, id)) {
         if (!members.has(id)) throw apiError(RESTJSONErrorCodes.UnknownMember);
@@ -128,7 +147,7 @@ function fakeGuild(overwrites: readonly Overwrite[]) {
   };
 
   const snapshot = () => [...state.values()].map((o) => ({ ...o })).sort((a, b) => a.id.localeCompare(b.id));
-  return { connect, can, snapshot, state, roles, members, failing, writes };
+  return { connect, can, snapshot, state, roles, members, failing, writes, category, hooks };
 }
 
 /** The channel as found live: the Member role's overwrite allows posting, plus unrelated bits to leave alone. */
@@ -159,25 +178,33 @@ const caseOf = (type: 'lock' | 'unlock'): CaseFields => ({
 
 let next = 0;
 /** A /lock or /unlock as the moderation handler plans it: the channel action, then its case. */
-function command(type: 'lock' | 'unlock'): Effect[] {
+function command(type: 'lock' | 'unlock', channelId = CHANNEL): Effect[] {
   const key = `interaction-${next++}:${type}`;
   return [
-    { kind: 'setChannelLock', idempotencyKey: key, reason: 'raid', guildId: G, channelId: CHANNEL, locked: type === 'lock', exemptRoleIds: EXEMPT },
-    { kind: 'recordCase', idempotencyKey: `${key}:case`, reason: 'raid', dependsOn: key, case: caseOf(type), modLog: { channelId: MOD_LOG, summary: type } },
+    { kind: 'setChannelLock', idempotencyKey: key, reason: 'raid', guildId: G, channelId, locked: type === 'lock', exemptRoleIds: EXEMPT },
+    { kind: 'recordCase', idempotencyKey: `${key}:case`, reason: 'raid', dependsOn: key, case: { ...caseOf(type), channelId }, modLog: { channelId: MOD_LOG, summary: type } },
   ];
 }
 
 /** A process: its own client and executor, over a guild and a store that outlive it. */
 function bot(guild: ReturnType<typeof fakeGuild>, store: Store, mode: () => Promise<ExecutionMode> = async () => ({ killSwitch: 'normal', dryRun: false })) {
   const discord = createDiscordJsPort(guild.connect());
+  const modLog: string[] = [];
   const executor = createExecutor({
-    discord: { ...discord, sendMessage: async () => ({ messageId: '700000000000000001' }) },
+    discord: {
+      ...discord,
+      sendMessage: async ({ content }) => {
+        modLog.push(content);
+        return { messageId: '700000000000000001' };
+      },
+    },
     store,
     mode,
     reportQueue: { channelId: MOD_LOG, render: () => ({ content: '' }) },
   });
-  const run = async (type: 'lock' | 'unlock') => (await executor.execute(command(type), 'manual')).outcomes[0]!;
-  return { lock: () => run('lock'), unlock: () => run('unlock') };
+  const execute = (type: 'lock' | 'unlock', channelId?: string) => executor.execute(command(type, channelId), 'manual');
+  const run = async (type: 'lock' | 'unlock') => (await execute(type)).outcomes[0]!;
+  return { lock: () => run('lock'), unlock: () => run('unlock'), execute, modLog };
 }
 
 function setup(start: readonly Overwrite[] = START, store: MemoryStore = createMemoryStore()) {
@@ -192,7 +219,8 @@ async function expectLocked(guild: ReturnType<typeof fakeGuild>) {
   for (const id of NON_STAFF) expect(await guild.can(id), id).toEqual([]);
   // MOD's own overwrite denies private threads, before and during the lock.
   expect(await guild.can(MOD)).toEqual(ALL.filter((p) => p !== 'CreatePrivateThreads'));
-  expect(await guild.can(QA)).toEqual(ALL);
+  // The Tester overwrite denies private threads, and a lock does not flip that.
+  expect(await guild.can(QA)).toEqual(ALL.filter((p) => p !== 'CreatePrivateThreads'));
   expect(await guild.can(BOT)).toEqual(ALL);
 }
 
@@ -382,6 +410,139 @@ describe('channel lock', () => {
     expect((await stopped.lock()).why).toBe('full-stop');
     expect(guild.writes).toEqual([]);
     expect(await store.getChannelLock(G, CHANNEL)).toBeUndefined();
+  });
+
+  it('unlocks past a write Discord keeps rejecting, when that overwrite never changed', async () => {
+    const { guild, store, lock, unlock } = setup();
+    const before = guild.snapshot();
+    guild.failing.add(MEMBER);
+    expect((await lock()).status).toBe('failed');
+    expect((await unlock()).status).toBe('applied');
+    expect(guild.snapshot()).toEqual(before);
+    expect(await store.getChannelLock(G, CHANNEL)).toBeUndefined();
+  });
+
+  it('keeps the bot and staff allowed while a deny the lock added cannot be removed', async () => {
+    const { guild, lock, unlock } = setup();
+    await lock();
+    guild.failing.add(MEMBER);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect((await unlock()).status).toBe('failed');
+      expect(guild.state.get(BOT)).toBeDefined();
+      expect(guild.state.get(MODERATOR)).toBeDefined();
+      expect(await guild.can(MOD)).toContain('SendMessages');
+    }
+  });
+
+  it('gives a staff role nothing it did not hold', async () => {
+    const guild = fakeGuild([role(MEMBER, P.SendMessages | P.CreatePublicThreads), role(TESTER, 0n, P.SendMessages)]);
+    guild.roles.set(G, P.ViewChannel | P.SendMessagesInThreads);
+    guild.roles.set(MODERATOR, P.SendMessages);
+    const before = guild.snapshot();
+    const staffBefore = await guild.can(MOD);
+    const run = bot(guild, createMemoryStore());
+    await run.lock();
+    // The moderator role holds SendMessages itself and SendMessagesInThreads through @everyone; no more.
+    expect(guild.state.get(MODERATOR)).toEqual(role(MODERATOR, P.SendMessages | P.SendMessagesInThreads));
+    expect(guild.state.get(TESTER)).toEqual(role(TESTER, P.SendMessagesInThreads, P.SendMessages));
+    expect(await guild.can(MOD)).toContain('SendMessages');
+    expect(staffBefore).toEqual(expect.arrayContaining(await guild.can(MOD)));
+    // The edge this leaves: the Tester role's own overwrite denies sending, so only the Member role's allow let QA
+    // send, and the lock removes that.
+    expect(await guild.can(QA)).not.toContain('SendMessages');
+    await run.unlock();
+    expect(guild.snapshot()).toEqual(before);
+  });
+
+  it('says when a channel synced with its category is not after unlock', async () => {
+    for (const changed of [false, true]) {
+      const { guild, execute, modLog } = setup();
+      guild.category.overwrites = START;
+      await execute('lock');
+      if (changed) guild.category.overwrites = [...START.filter((o) => o.id !== MEMBER), role(MEMBER, 0n, P.ViewChannel)];
+      await execute('unlock');
+      expect(modLog.at(-1)!.includes('do not now')).toBe(changed);
+      // Never synced back by the bot.
+      expect(guild.state.get(MEMBER)!.deny).toBe(P.AttachFiles);
+    }
+  });
+
+  const metadata = (value: string) => Object.fromEntries(ALL.map((p) => [`lockReplaced.${p}`, value]));
+  const v025 = (store: MemoryStore, key: string, data: Record<string, string>) =>
+    store.createCase(key, { ...caseOf('lock'), reason: 'raid', metadata: data });
+
+  it('takes the first recorded state when later v0.2.5 lock cases have none or only the lock’s deny', async () => {
+    const locked = [role(G, 0n, POSTING), ...START.slice(1)];
+    for (const later of [[{}], [{}, metadata('deny')]]) {
+      const { guild, store, lock, unlock } = setup(locked);
+      await v025(store, 'first', metadata('allow'));
+      for (const [i, data] of later.entries()) await v025(store, `later-${i}`, data);
+      await lock();
+      await unlock();
+      expect(guild.state.get(G)).toEqual(role(G, POSTING));
+    }
+  });
+
+  it('says so instead of silently keeping a deny as the original when no case recorded it', async () => {
+    const locked = [role(G, 0n, POSTING), ...START.slice(1)];
+    for (const cases of [[{}], [{}, metadata('deny')]]) {
+      const { store, execute, modLog } = setup(locked);
+      for (const [i, data] of cases.entries()) await v025(store, `case-${i}`, data);
+      await execute('lock');
+      expect(modLog.at(-1)).toContain('did not record what @everyone held');
+      await execute('unlock');
+      expect(modLog.at(-1)).toContain('did not record what @everyone held');
+    }
+    const bare = setup(locked);
+    await v025(bare.store, 'case', {});
+    expect((await bare.unlock()).detail).toEqual({ result: 'not-locked', priorUnknown: true });
+    expect(bare.guild.writes).toEqual([]);
+  });
+
+  it('reads the kill switch before every overwrite write and stays recoverable', async () => {
+    for (const type of ['lock', 'unlock'] as const) {
+      // Full-stop turns on during the fetch that precedes write number `stopAt`.
+      for (const stopAt of [1, 2, 4]) {
+        const guild = fakeGuild(START);
+        const store = createMemoryStore();
+        const before = guild.snapshot();
+        let stop = false;
+        if (type === 'unlock') await bot(guild, store).lock();
+        const done = guild.writes.length;
+        guild.hooks.afterChannelRead = () => {
+          // On the first channel read after write number stopAt - 1.
+          if (guild.writes.length - done === stopAt - 1) stop = true;
+        };
+        const run = bot(guild, store, async () => ({ killSwitch: stop ? 'full-stop' : 'normal', dryRun: false }));
+        const outcome = await run[type]();
+        expect(guild.writes.length - done, `${type} ${stopAt}`).toBeLessThanOrEqual(stopAt - 1);
+        expect(outcome.status).toBe(guild.writes.length === done ? 'skipped' : 'failed');
+        guild.hooks.afterChannelRead = undefined;
+        stop = false;
+        await bot(guild, store).unlock();
+        expect(guild.snapshot()).toEqual(before);
+      }
+    }
+  });
+
+  it('points a thread at its parent channel', async () => {
+    const { guild, execute } = setup();
+    for (const type of ['lock', 'unlock'] as const) {
+      expect((await execute(type, THREAD)).outcomes[0]!.detail).toEqual({ result: 'thread', parentId: CHANNEL });
+    }
+    expect(guild.writes).toEqual([]);
+  });
+
+  it('tells the moderator what to do about a partly applied lock or unlock', async () => {
+    const { guild, execute, modLog } = setup();
+    guild.failing.add(MEMBER);
+    const locked = replyFor({ content: 'Locked.', ephemeral: true }, await execute('lock'));
+    expect(locked.content).toBe(LOCK_INCOMPLETE_REPLY);
+    guild.failing.clear();
+    await execute('lock');
+    guild.failing.add(MEMBER);
+    expect(replyFor({ content: 'Unlocked.', ephemeral: true }, await execute('unlock')).content).toBe(UNLOCK_INCOMPLETE_REPLY);
+    expect(modLog).toHaveLength(1);
   });
 
   it('serializes concurrent locks', async () => {

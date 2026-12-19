@@ -151,8 +151,8 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
     async deleteChannelLock(guildId, channelId) {
       channelLocks.delete(pair(guildId, channelId));
     },
-    async latestChannelCase(guildId, channelId, types) {
-      return copy(cases.findLast((c) => c.guildId === guildId && c.channelId === channelId && types.includes(c.type)));
+    async latestChannelCase(guildId, channelId, types, beforeCaseNumber = Infinity) {
+      return copy(cases.findLast((c) => c.guildId === guildId && c.channelId === channelId && types.includes(c.type) && c.caseNumber < beforeCaseNumber));
     },
     async listCases(guildId, targetUserId, limit) {
       return copy(cases.filter((c) => c.guildId === guildId && c.targetUserId === targetUserId).reverse().slice(0, limit));

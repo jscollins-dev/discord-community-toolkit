@@ -226,6 +226,12 @@ export const DRY_RUN_NOTE = '[DRY RUN] Nothing was applied to members or channel
 export const REPORT_COOLDOWN_REPLY = 'You filed a report a moment ago. Please wait a few minutes before filing another.';
 export const REPORT_NOT_FILED_REPLY = 'Your report could not be filed.';
 export const NOT_LOCKED_REPLY = 'Nothing changed: the bot has no lock on that channel to undo.';
+export const LOCK_INCOMPLETE_REPLY =
+  'The lock was not fully applied: the channel may be only partly locked. Run /lock again to finish it, or /unlock to undo it. If the kill switch is on, resume it with /killswitch first.';
+export const UNLOCK_INCOMPLETE_REPLY =
+  'The unlock was not fully applied: the channel may be only partly unlocked. Run /unlock again. If the kill switch is on, resume it with /killswitch first.';
+export const UNKNOWN_LOCK_REPLY =
+  'Nothing changed: an earlier lock on that channel did not record what it replaced. Change its permissions by hand.';
 export const ERROR_REPLY = 'Something went wrong. Nothing was changed.';
 
 /** What to say when the store declined an effect. Undefined when the handler's own reply still holds. */
@@ -240,7 +246,9 @@ function refusalReply(outcome: EffectOutcome): string | undefined {
     case 'muted':
       return REPORT_NOT_FILED_REPLY;
     case 'not-locked':
-      return NOT_LOCKED_REPLY;
+      return detail.priorUnknown ? UNKNOWN_LOCK_REPLY : NOT_LOCKED_REPLY;
+    case 'thread':
+      return `Nothing changed: that is a thread or forum post, which has no permissions of its own. Run the command on its parent channel${detail.parentId ? ` <#${detail.parentId}>` : ''} instead.`;
     case 'conflict':
       if ('current' in detail) return `Nothing changed: the kill switch was changed meanwhile and is now ${detail.current}.`;
       return detail.status === null ? 'That report no longer exists.' : `Nothing changed: that report is already ${detail.status}.`;
@@ -296,6 +304,9 @@ export function replyFor(reply: HandlerReply | undefined, result: ExecutionResul
     const text = refusalReply(refused);
     if (text !== undefined) return replace(text);
   }
+  // A channel lock can stop part-way, with no case and so nothing in the mod-log to check: say what to do instead.
+  const lock = outcomes.find((o) => o.effect.kind === 'setChannelLock' && notApplied(o, false));
+  if (lock?.effect.kind === 'setChannelLock') return replace(lock.effect.locked ? LOCK_INCOMPLETE_REPLY : UNLOCK_INCOMPLETE_REPLY);
   if (outcomes.some((o) => notApplied(o, refused !== undefined))) return replace(NOT_APPLIED_REPLY);
   const dryRun = result.outcomes.some((o) => o.why === 'dry-run' || o.effect.idempotencyKey.startsWith(DRY_RUN_KEY_PREFIX));
   const content = dryRun ? `${base.content}\n${DRY_RUN_NOTE}` : base.content;

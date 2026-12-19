@@ -141,6 +141,8 @@ export const channelLocks = pgTable(
           lockTo: 'allow' | 'deny';
           existed: boolean;
           before: Record<'SendMessages' | 'SendMessagesInThreads' | 'CreatePublicThreads' | 'CreatePrivateThreads', 'allow' | 'deny' | 'inherit'>;
+          synced?: boolean;
+          priorUnknown?: boolean;
         }[]
       >()
       .notNull(),

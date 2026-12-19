@@ -32,10 +32,11 @@ function fakeDiscord(failing: readonly string[] = []) {
     banMember: method('banMember'),
     unbanMember: method('unbanMember'),
     setSlowmode: method('setSlowmode'),
+    describeChannel: async () => ({ thread: false }),
     async planChannelLock(input) {
       calls.push({ method: 'planChannelLock', input: { ...input } });
       const before = { SendMessages: 'inherit', SendMessagesInThreads: 'inherit', CreatePublicThreads: 'inherit', CreatePrivateThreads: 'inherit' } as const;
-      return [{ id: input.guildId, type: 'role', lockTo: 'deny', existed: false, before }];
+      return [{ id: input.guildId, type: 'role', lockTo: 'deny', existed: false, before, set: {} }];
     },
     setChannelOverwrite: method('setChannelOverwrite'),
     sendDirectMessage: method('sendDirectMessage'),

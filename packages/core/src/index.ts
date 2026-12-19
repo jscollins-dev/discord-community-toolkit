@@ -79,6 +79,7 @@ export {
   type ChannelLockEntry,
   type ChannelLockPermission,
   type ChannelLockState,
+  type ChannelLockStep,
   type Clock,
   type BotMessage,
   type DiscordPort,

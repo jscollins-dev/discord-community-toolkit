@@ -1,4 +1,5 @@
 import { effectClass, type Effect, type ModLogLine } from './effects.js';
+import type { Snowflake } from './events.js';
 import type { BoostPeriodResult, DmStatus, KillSwitchResult, KillSwitchState, ReportIntakeResult, TransitionResult } from './records.js';
 
 export { KILL_SWITCH_STATES, type KillSwitchState } from './records.js';
@@ -230,7 +231,8 @@ export type OutcomeDetail =
   | KillSwitchResult
   | BoostPeriodResult
   /** An unlock with no open toolkit lock on the channel to undo. */
-  | { readonly result: 'not-locked' };
+  | { readonly result: 'not-locked'; readonly priorUnknown?: true }
+  | { readonly result: 'thread'; readonly parentId?: Snowflake };
 
 export interface EffectOutcome {
   /** The effect as executed (after any dry-run rewrite), or as given when skipped. */
