@@ -124,6 +124,36 @@ export const caseNotes = pgTable(
 );
 
 /**
+ * A locked channel's prior permission overwrites, written before the lock touches Discord and deleted once an
+ * unlock has put them back. One row per locked channel; an unlock of a lock from an earlier release leaves a row
+ * that marks its lock cases as done.
+ */
+export const channelLocks = pgTable(
+  'channel_locks',
+  {
+    guildId: text('guild_id').notNull(),
+    channelId: text('channel_id').notNull(),
+    /** core's ChannelLockEntry[] (db may not import core). IDs and permission states only. */
+    overwrites: jsonb('overwrites')
+      .$type<
+        readonly {
+          id: string;
+          type: 'role' | 'member';
+          lockTo: 'allow' | 'deny';
+          existed: boolean;
+          before: Record<'SendMessages' | 'SendMessagesInThreads' | 'CreatePublicThreads' | 'CreatePrivateThreads', 'allow' | 'deny' | 'inherit'>;
+          synced?: boolean;
+          priorUnknown?: boolean;
+          closedThroughCase?: number;
+        }[]
+      >()
+      .notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.guildId, t.channelId] })],
+);
+
+/**
  * Member reports. Stored: who reported whom, the reporter's own words, a message link if given. Never the
  * reported message's text.
  */

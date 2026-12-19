@@ -1,4 +1,5 @@
 import { effectClass, type Effect, type ModLogLine } from './effects.js';
+import type { Snowflake } from './events.js';
 import type { BoostPeriodResult, DmStatus, KillSwitchResult, KillSwitchState, ReportIntakeResult, TransitionResult } from './records.js';
 
 export { KILL_SWITCH_STATES, type KillSwitchState } from './records.js';
@@ -230,7 +231,8 @@ export type OutcomeDetail =
   | KillSwitchResult
   | BoostPeriodResult
   /** An unlock with no open toolkit lock on the channel to undo. */
-  | { readonly result: 'not-locked' };
+  | { readonly result: 'not-locked'; readonly priorUnknown?: true }
+  | { readonly result: 'thread'; readonly parentId?: Snowflake };
 
 export interface EffectOutcome {
   /** The effect as executed (after any dry-run rewrite), or as given when skipped. */
@@ -238,6 +240,8 @@ export interface EffectOutcome {
   readonly status: EffectStatus;
   readonly why?: SkipReason;
   readonly detail?: OutcomeDetail;
+  /** Warnings about an applied action that whoever ran the command must see, also when no mod-log line gets out. */
+  readonly notes?: readonly string[];
   /**
    * For status 'duplicate': the earlier run of this key was applied. Effects that depend on it may run (their own
    * keys stop them repeating), so a record lost after its action succeeded is written on replay.

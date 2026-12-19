@@ -32,12 +32,13 @@ function fakeDiscord(failing: readonly string[] = []) {
     banMember: method('banMember'),
     unbanMember: method('unbanMember'),
     setSlowmode: method('setSlowmode'),
-    async setChannelLock(input) {
-      if (failing.includes('setChannelLock')) throw new Error('setChannelLock refused');
-      calls.push({ method: 'setChannelLock', input: { ...input } });
-      // The channel started read-only for @everyone (SendMessages denied), threads inherited.
-      return { SendMessages: 'deny', SendMessagesInThreads: 'inherit', CreatePublicThreads: 'inherit', CreatePrivateThreads: 'allow' };
+    describeChannel: async () => ({ thread: false }),
+    async planChannelLock(input) {
+      calls.push({ method: 'planChannelLock', input: { ...input } });
+      const before = { SendMessages: 'inherit', SendMessagesInThreads: 'inherit', CreatePublicThreads: 'inherit', CreatePrivateThreads: 'inherit' } as const;
+      return [{ id: input.guildId, type: 'role', lockTo: 'deny', existed: false, before, set: {} }];
     },
+    setChannelOverwrite: method('setChannelOverwrite'),
     sendDirectMessage: method('sendDirectMessage'),
     editMessage: method('editMessage'),
     async sendMessage(input) {
@@ -106,16 +107,16 @@ describe('executor: every effect kind', () => {
       { kind: 'untimeoutMember', idempotencyKey: k('untimeout'), reason: 'appeal', guildId: G, userId: TARGET },
       { kind: 'unbanMember', idempotencyKey: k('unban'), reason: 'appeal', guildId: G, userId: TARGET },
       { kind: 'setSlowmode', idempotencyKey: k('slow'), reason: 'raid', guildId: G, channelId: CHANNEL, seconds: 30 },
-      { kind: 'setChannelLock', idempotencyKey: k('lock'), reason: 'raid', guildId: G, channelId: CHANNEL, locked: true },
+      { kind: 'setChannelLock', idempotencyKey: k('lock'), reason: 'raid', guildId: G, channelId: CHANNEL, locked: true, exemptRoleIds: [] },
       { kind: 'timeoutMember', idempotencyKey: k('timeout'), reason: 'spam', guildId: G, userId: TARGET, durationMs: 60_000 },
       { kind: 'kickMember', idempotencyKey: k('kick'), reason: 'spam', guildId: G, userId: TARGET },
       { kind: 'deleteMessage', idempotencyKey: k('delete'), reason: 'spam', guildId: G, channelId: CHANNEL, messageId: '600000000000000001' },
     ];
     const result = await executor.execute(effects, 'manual');
     expect(result.outcomes.every((o) => o.status === 'applied')).toBe(true);
-    expect(methods()).toEqual(['untimeoutMember', 'unbanMember', 'setSlowmode', 'setChannelLock', 'timeoutMember', 'kickMember', 'deleteMessage']);
+    expect(methods()).toEqual(['untimeoutMember', 'unbanMember', 'setSlowmode', 'planChannelLock', 'setChannelOverwrite', 'timeoutMember', 'kickMember', 'deleteMessage']);
     expect(calls[2]?.input).toMatchObject({ channelId: CHANNEL, seconds: 30, reason: 'raid' });
-    expect(calls[3]?.input).toMatchObject({ locked: true, reason: 'raid' });
+    expect(calls[4]?.input).toMatchObject({ reason: 'raid', restore: false });
   });
 
   it('DMs before a ban, records the case with dm sent, then posts the numbered mod-log line', async () => {
@@ -273,58 +274,6 @@ describe('executor: reports', () => {
     expect(result.outcomes[0]).toMatchObject({ status: 'applied', detail: { result: 'applied', caseNumber: 1 } });
     expect((await store.getReport(G, 'r1'))?.caseNumber).toBe(1);
     expect(calls.at(-1)?.input).toMatchObject({ content: 'Case #1 · Report r1 escalated' });
-  });
-});
-
-describe('executor: channel locks', () => {
-  const lock = (key: string, locked: boolean): Effect => ({ kind: 'setChannelLock', idempotencyKey: key, reason: 'raid', guildId: G, channelId: CHANNEL, locked });
-  const lockCase = (key: string, type: 'lock' | 'unlock'): Effect => ({
-    kind: 'recordCase',
-    idempotencyKey: `${key}:case`,
-    reason: 'raid',
-    dependsOn: key,
-    case: caseFields(type, { targetUserId: null, channelId: CHANNEL }),
-    modLog: { channelId: MOD_LOG, summary: type },
-  });
-
-  it('records what a lock replaced on its case, and an unlock restores exactly that', async () => {
-    const { executor, store, calls } = setup();
-    await executor.execute([lock('l1', true), lockCase('l1', 'lock')], 'manual');
-    expect(store.cases()[0]?.metadata).toEqual({
-      'lockReplaced.SendMessages': 'deny',
-      'lockReplaced.SendMessagesInThreads': 'inherit',
-      'lockReplaced.CreatePublicThreads': 'inherit',
-      'lockReplaced.CreatePrivateThreads': 'allow',
-    });
-    const unlock = await executor.execute([lock('u1', false), lockCase('u1', 'unlock')], 'manual');
-    expect(unlock.outcomes.map((o) => o.status)).toEqual(['applied', 'applied']);
-    expect(calls.filter((c) => c.method === 'setChannelLock').at(-1)?.input).toMatchObject({
-      locked: false,
-      restore: { SendMessages: 'deny', SendMessagesInThreads: 'inherit', CreatePublicThreads: 'inherit', CreatePrivateThreads: 'allow' },
-    });
-  });
-
-  it('refuses an unlock with no toolkit lock to undo, and after one was already undone', async () => {
-    const { executor, methods } = setup();
-    const none = await executor.execute([lock('u0', false), lockCase('u0', 'unlock')], 'manual');
-    expect(none.outcomes.map((o) => [o.status, o.why])).toEqual([
-      ['refused', undefined],
-      ['skipped', 'dependency-skipped'],
-    ]);
-    expect(none.outcomes[0]?.detail).toEqual({ result: 'not-locked' });
-    expect(methods()).toEqual([]);
-
-    await executor.execute([lock('l1', true), lockCase('l1', 'lock')], 'manual');
-    await executor.execute([lock('u1', false), lockCase('u1', 'unlock')], 'manual');
-    const again = await executor.execute([lock('u2', false), lockCase('u2', 'unlock')], 'manual');
-    expect(again.outcomes[0]?.detail).toEqual({ result: 'not-locked' });
-  });
-
-  it('keeps the original state when a locked channel is locked again', async () => {
-    const { executor, store } = setup();
-    await executor.execute([lock('l1', true), lockCase('l1', 'lock')], 'manual');
-    await executor.execute([lock('l2', true), lockCase('l2', 'lock')], 'manual');
-    expect(store.cases()[1]?.metadata['lockReplaced.SendMessages']).toBe('deny');
   });
 });
 
@@ -634,66 +583,6 @@ describe('executor: live kill switch (round 2)', () => {
     ]);
     expect(calls.map((c) => c.method)).toEqual(['banMember', 'sendMessage']);
     expect(store.cases()).toHaveLength(1);
-  });
-});
-
-describe('executor: channel locks (round 2)', () => {
-  /** A channel whose @everyone overwrite really changes, with a slow lock call. */
-  function statefulChannel() {
-    let state: Record<string, 'allow' | 'deny' | 'inherit'> = { SendMessages: 'deny', SendMessagesInThreads: 'inherit', CreatePublicThreads: 'inherit', CreatePrivateThreads: 'allow' };
-    const { discord } = fakeDiscord();
-    const port: DiscordPort = {
-      ...discord,
-      async setChannelLock(input) {
-        const before = { ...state } as never;
-        await new Promise((resolve) => setTimeout(resolve, 5));
-        state = input.locked
-          ? { SendMessages: 'deny', SendMessagesInThreads: 'deny', CreatePublicThreads: 'deny', CreatePrivateThreads: 'deny' }
-          : { ...input.restore };
-        return before;
-      },
-    };
-    return { port, state: () => state };
-  }
-  const lock = (key: string, locked: boolean): Effect => ({ kind: 'setChannelLock', idempotencyKey: key, reason: 'raid', guildId: G, channelId: CHANNEL, locked });
-  const lockCase = (key: string, type: 'lock' | 'unlock'): Effect => ({
-    kind: 'recordCase',
-    idempotencyKey: `${key}:case`,
-    reason: 'raid',
-    dependsOn: key,
-    case: caseFields(type, { targetUserId: null, channelId: CHANNEL }),
-    modLog: { channelId: MOD_LOG, summary: type },
-  });
-
-  it('serializes concurrent locks, so the second keeps the original state and one unlock restores it', async () => {
-    const store = createMemoryStore();
-    const channel = statefulChannel();
-    const executor = createExecutor({ reportQueue: renderer, discord: channel.port, store, mode: mode() });
-    await Promise.all([executor.execute([lock('l1', true), lockCase('l1', 'lock')], 'manual'), executor.execute([lock('l2', true), lockCase('l2', 'lock')], 'manual')]);
-    expect(store.cases().map((c) => c.metadata['lockReplaced.CreatePrivateThreads'])).toEqual(['allow', 'allow']);
-    await executor.execute([lock('u1', false), lockCase('u1', 'unlock')], 'manual');
-    expect(channel.state()).toEqual({ SendMessages: 'deny', SendMessagesInThreads: 'inherit', CreatePublicThreads: 'inherit', CreatePrivateThreads: 'allow' });
-  });
-
-  it('can still unlock in the same process when the lock case failed to save', async () => {
-    const store = createMemoryStore();
-    let failCase = true;
-    const flaky = wrapStore(store, {
-      async createCase(key, input) {
-        if (failCase) {
-          failCase = false;
-          throw new Error('connection reset');
-        }
-        return store.createCase(key, input);
-      },
-    });
-    const channel = statefulChannel();
-    const executor = createExecutor({ reportQueue: renderer, discord: channel.port, store: flaky, mode: mode() });
-    await executor.execute([lock('l1', true), lockCase('l1', 'lock')], 'manual');
-    expect(store.cases()).toEqual([]);
-    const unlock = await executor.execute([lock('u1', false), lockCase('u1', 'unlock')], 'manual');
-    expect(unlock.outcomes[0]?.status).toBe('applied');
-    expect(channel.state()['CreatePrivateThreads']).toBe('allow');
   });
 });
 

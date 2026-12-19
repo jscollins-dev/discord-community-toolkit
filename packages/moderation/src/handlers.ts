@@ -330,7 +330,7 @@ const lockHandler =
     channelAction(event, ctx, (channelId, reason) => ({
       type: locked ? 'lock' : 'unlock',
       label: locked ? 'Lock' : 'Unlock',
-      effect: { kind: 'setChannelLock', idempotencyKey: keyOf(event, locked ? 'lock' : 'unlock'), reason, guildId: event.guildId, channelId, locked },
+      effect: { kind: 'setChannelLock', idempotencyKey: keyOf(event, locked ? 'lock' : 'unlock'), reason, guildId: event.guildId, channelId, locked, exemptRoleIds: [...ctx.config.roles.moderators, ...(ctx.config.roles.lockExempt ?? [])] },
       applied: `${locked ? 'Locked' : 'Unlocked'} ${channel(channelId)}.`,
       wouldBe: `${channel(channelId)} would be ${locked ? 'locked' : 'unlocked'}`,
     }));

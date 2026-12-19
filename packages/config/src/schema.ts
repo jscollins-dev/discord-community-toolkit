@@ -14,6 +14,11 @@ export const toolkitConfigSchema = z.strictObject({
   roles: z.strictObject({
     /** Members with any of these roles may run moderation commands. Checked in the handler, not only by Discord. */
     moderators: z.array(snowflake).min(1),
+    /**
+     * Roles that keep posting in a locked channel, besides the moderator roles (which always do). Posting only:
+     * these roles get no moderation commands from this list.
+     */
+    lockExempt: z.array(snowflake).default([]),
   }),
   modules: z.strictObject({
     automod: z

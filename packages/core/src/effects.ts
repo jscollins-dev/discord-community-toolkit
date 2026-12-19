@@ -56,7 +56,8 @@ export type Effect =
   | E<'banMember', { guildId: Snowflake; userId: Snowflake; deleteMessageSeconds: number }>
   | E<'unbanMember', { guildId: Snowflake; userId: Snowflake }>
   | E<'setSlowmode', { guildId: Snowflake; channelId: Snowflake; seconds: number }>
-  | E<'setChannelLock', { guildId: Snowflake; channelId: Snowflake; locked: boolean }>
+  /** exemptRoleIds: the roles that keep posting while the channel is locked. An unlock ignores them. */
+  | E<'setChannelLock', { guildId: Snowflake; channelId: Snowflake; locked: boolean; exemptRoleIds: readonly Snowflake[] }>
   /** Best-effort DM. Put it before a kick or ban: after one, Discord no longer delivers it. */
   | E<'notifyUser', { guildId: Snowflake; userId: Snowflake; text: string }>
   /**

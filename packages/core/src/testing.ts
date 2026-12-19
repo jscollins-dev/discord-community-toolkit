@@ -1,6 +1,6 @@
 import type { EffectKind } from './effects.js';
 import type { Snowflake } from './events.js';
-import { readPortOf, type ClaimOutcome, type ReadPort, type Store } from './ports.js';
+import { readPortOf, type ChannelLockEntry, type ClaimOutcome, type ReadPort, type Store } from './ports.js';
 import type { BoostPeriod, CaseRecord, KillSwitchState, NewCase, NewCaseNote, RecordResult, ReportIntakeResult, ReportRecord, TransitionResult } from './records.js';
 
 export interface ClaimRecord {
@@ -36,6 +36,7 @@ export interface MemoryStoreOptions {
 export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore {
   const now = options.now ?? (() => new Date());
   const claimed = new Map<string, ClaimRecord>();
+  const channelLocks = new Map<string, readonly ChannelLockEntry[]>();
   const cases: CaseRecord[] = [];
   const notes: NewCaseNote[] = [];
   const reports: ReportRecord[] = [];
@@ -141,8 +142,17 @@ export function createMemoryStore(options: MemoryStoreOptions = {}): MemoryStore
       if (!found) throw new Error(`no case #${caseNumber}`);
       cases[index] = { ...found, metadata: { ...found.metadata, dm } };
     },
-    async latestChannelCase(guildId, channelId, types) {
-      return copy(cases.findLast((c) => c.guildId === guildId && c.channelId === channelId && types.includes(c.type)));
+    async getChannelLock(guildId, channelId) {
+      return copy(channelLocks.get(pair(guildId, channelId)));
+    },
+    async saveChannelLock(guildId, channelId, entries) {
+      channelLocks.set(pair(guildId, channelId), copy(entries));
+    },
+    async deleteChannelLock(guildId, channelId) {
+      channelLocks.delete(pair(guildId, channelId));
+    },
+    async latestChannelCase(guildId, channelId, types, beforeCaseNumber = Infinity) {
+      return copy(cases.findLast((c) => c.guildId === guildId && c.channelId === channelId && types.includes(c.type) && c.caseNumber < beforeCaseNumber));
     },
     async listCases(guildId, targetUserId, limit) {
       return copy(cases.filter((c) => c.guildId === guildId && c.targetUserId === targetUserId).reverse().slice(0, limit));
